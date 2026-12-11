@@ -84,6 +84,7 @@ def test_clip_e2e_two_tasks_save_and_auto_resume(tmp_path: Path):
         damping_lambda=0.75,
         share_qkv_covariance=True,
     )
+    model_s1.to(hw.device)
     # Verify non-target parameters (patch_embed, head, k_proj, out_proj) are frozen
     assert not model_s1.patch_embed.weight.requires_grad
     assert not model_s1.vision_model.blocks[0].self_attn.k_proj.weight.requires_grad
@@ -137,6 +138,7 @@ def test_clip_e2e_two_tasks_save_and_auto_resume(tmp_path: Path):
         damping_lambda=0.75,
         share_qkv_covariance=True,
     )
+    model_s2.to(hw.device)
     logger_s2 = ExperimentLogger(str(run_dir), experiment_name="clip_s2")
     trainer_s2 = CLIPContinualTrainer(
         model=model_s2,
