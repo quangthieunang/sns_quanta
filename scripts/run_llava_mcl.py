@@ -15,9 +15,11 @@ from __future__ import annotations
 
 import argparse
 import sys
+import tarfile
+import zipfile
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 import torch
 import torch.nn as nn
@@ -154,6 +156,175 @@ def load_llava_model_and_processor(cfg: Dict[str, Any], hw):
     return model, processor
 
 
+def _strip_kaggle_prefix(path_str: str) -> Optional[str]:
+    """Strip `/kaggle/input/<slug>/` or `/kaggle/input/datasets/<user>/<slug>/` prefix."""
+    p = path_str.replace("\\", "/")
+    if p.startswith("/kaggle/input/datasets/"):
+        parts = p.split("/")
+        # ['', 'kaggle', 'input', 'datasets', '<user>', '<slug>', ...]
+        if len(parts) >= 6:
+            return "/".join(parts[6:])
+    elif p.startswith("/kaggle/input/"):
+        parts = p.split("/")
+        # ['', 'kaggle', 'input', '<slug>', ...]
+        if len(parts) >= 4:
+            return "/".join(parts[4:])
+    return None
+
+
+def _maybe_unpack_kaggle_archives(config_dir: Path, logger: ExperimentLogger) -> Optional[Path]:
+    """If Kaggle dataset uploaded with `-r tar` left .tar/.zip files unextracted, unpack them into /tmp once."""
+    archives = [
+        p for p in sorted(config_dir.iterdir())
+        if p.is_file() and p.name.lower().endswith((".tar", ".tar.gz", ".tgz", ".zip"))
+    ]
+    if not archives:
+        return None
+    tmp_base = Path("/tmp") if Path("/tmp").exists() else Path("./_tmp_unpacked")
+    unpack_dir = tmp_base / f"sns_quanta_unpacked_{config_dir.name}"
+    marker = unpack_dir / ".extracted_ok"
+    if marker.is_file():
+        logger.info(f"Using already-unpacked Kaggle archives at {unpack_dir}")
+        return unpack_dir
+
+    unpack_dir.mkdir(parents=True, exist_ok=True)
+    for arc in archives:
+        low = arc.name.lower()
+        stem = arc.name[:-7] if low.endswith(".tar.gz") else arc.stem
+        logger.info(f"Unpacking Kaggle archive {arc} -> {unpack_dir} ...")
+        if low.endswith(".zip"):
+            with zipfile.ZipFile(arc, "r") as zf:
+                names = [n for n in zf.namelist() if n and not n.startswith("__MACOSX/")]
+                top_dirs = {n.split("/")[0] for n in names if "/" in n}
+                target = unpack_dir if (len(top_dirs) == 1 and stem in top_dirs) else (unpack_dir / stem)
+                target.mkdir(parents=True, exist_ok=True)
+                zf.extractall(target, members=names)
+        else:
+            with tarfile.open(arc, "r:*") as tf:
+                names = [m.name.lstrip("./") for m in tf.getmembers() if m.name]
+                top_dirs = {n.split("/")[0] for n in names if "/" in n}
+                target = unpack_dir if (len(top_dirs) == 1 and stem in top_dirs) else (unpack_dir / stem)
+                target.mkdir(parents=True, exist_ok=True)
+                tf.extractall(target)
+    marker.write_text("ok", encoding="utf-8")
+    return unpack_dir
+
+
+def _resolve_kaggle_data_paths(
+    cfg: Dict[str, Any],
+    config_path: str,
+    task_map_key: str,
+    logger: ExperimentLogger,
+) -> None:
+    """
+    Rebase YAML paths onto the actual Kaggle dataset mount directory (e.g.
+    `/kaggle/input/datasets/<user>/<slug>` vs `/kaggle/input/<slug>`) and
+    transparently unpack `-r tar` archives into `/tmp` if Kaggle did not auto-extract them.
+    """
+    task_cfgs = cfg["data"].get(task_map_key, {})
+    if not task_cfgs:
+        return
+
+    # Quick check: if every configured train_file already exists on disk, nothing to rebase
+    all_exist = all(
+        (not tcfg.get("train_file")) or Path(tcfg["train_file"]).is_file()
+        for tcfg in task_cfgs.values()
+    )
+    if all_exist:
+        return
+
+    config_dir = Path(config_path).resolve().parent
+    search_roots: List[Path] = [config_dir]
+    # Also include existing image_roots (important when config was copied to /kaggle/working/active_llava_config.yaml)
+    for orig_r in cfg["data"].get("image_roots") or []:
+        rp = Path(orig_r)
+        if rp.is_dir() and rp not in search_roots:
+            search_roots.append(rp)
+    # Also scan /kaggle/input dataset mount dirs if present
+    kaggle_in = Path("/kaggle/input")
+    if kaggle_in.is_dir():
+        for cand in sorted(kaggle_in.glob("*")):
+            if cand.is_dir() and cand.name != "datasets" and cand not in search_roots:
+                search_roots.append(cand)
+        datasets_dir = kaggle_in / "datasets"
+        if datasets_dir.is_dir():
+            for cand in sorted(datasets_dir.glob("*/*")):
+                if cand.is_dir() and cand not in search_roots:
+                    search_roots.append(cand)
+
+    # Check if rebasing to existing search_roots alone resolves at least one train_file
+    def _try_resolve_file(orig: str, roots: List[Path]) -> Optional[Path]:
+        if not orig:
+            return None
+        if Path(orig).is_file():
+            return Path(orig)
+        rel = _strip_kaggle_prefix(orig)
+        if not rel:
+            return None
+        rel_path = Path(rel)
+        for rt in roots:
+            cand = rt / rel_path
+            if cand.is_file():
+                return cand
+            # Also try stripping one leading directory (e.g. UCIT/ImageNet-R/... -> ImageNet-R/...)
+            if len(rel_path.parts) > 1:
+                cand2 = rt / Path(*rel_path.parts[1:])
+                if cand2.is_file():
+                    return cand2
+        return None
+
+    sample_train = next((tcfg.get("train_file", "") for tcfg in task_cfgs.values() if tcfg.get("train_file")), "")
+    if sample_train and _try_resolve_file(sample_train, search_roots) is None:
+        for rt in list(search_roots):
+            unpack_dir = _maybe_unpack_kaggle_archives(rt, logger)
+            if unpack_dir is not None and unpack_dir not in search_roots:
+                search_roots.insert(0, unpack_dir)
+
+    rebased_any = False
+    for tname, tcfg in task_cfgs.items():
+        for split_key in ("train_file", "eval_file"):
+            orig = tcfg.get(split_key, "")
+            resolved = _try_resolve_file(orig, search_roots)
+            if resolved is not None and str(resolved) != orig:
+                tcfg[split_key] = str(resolved)
+                rebased_any = True
+
+    # Rebase & enrich image_roots
+    new_roots: List[str] = []
+    seen = set()
+
+    def _add_root(p: Path) -> None:
+        s = str(p)
+        if s not in seen and p.is_dir():
+            seen.add(s)
+            new_roots.append(s)
+
+    for rt in search_roots:
+        _add_root(rt)
+        for child in sorted(rt.iterdir()):
+            if child.is_dir():
+                _add_root(child)
+
+    for orig_r in cfg["data"].get("image_roots") or []:
+        if Path(orig_r).is_dir():
+            _add_root(Path(orig_r))
+        rel = _strip_kaggle_prefix(orig_r)
+        if rel is not None:
+            for rt in search_roots:
+                cand = (rt / rel) if rel else rt
+                if cand.is_dir():
+                    _add_root(cand)
+
+    if new_roots:
+        cfg["data"]["image_roots"] = new_roots
+
+    if rebased_any:
+        logger.info(f"Auto-rebased Kaggle dataset paths using roots: {[str(r) for r in search_roots]}")
+    else:
+        listing = [p.name for p in sorted(config_dir.iterdir())] if config_dir.is_dir() else []
+        logger.info(f"Config dir {config_dir} contents: {listing}")
+
+
 def main(args: argparse.Namespace) -> Dict[str, Any]:
     with open(args.config, "r", encoding="utf-8") as f:
         cfg = yaml.safe_load(f)
@@ -192,6 +363,7 @@ def main(args: argparse.Namespace) -> Dict[str, Any]:
         eval_mode = "teacher_forcing"
     else:
         task_map_key = "mllm_dcl_tasks" if benchmark.lower() in ("mllm_dcl", "mllm-dcl", "dcl") else "ucit_tasks"
+        _resolve_kaggle_data_paths(cfg, args.config, task_map_key, logger)
         tasks = load_mllm_benchmark(
             benchmark=benchmark,
             task_configs=cfg["data"][task_map_key],
