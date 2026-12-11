@@ -1,0 +1,473 @@
+"""
+Continual Learning Training & Evaluation Engine for CLIP ViT-B/16 on MTIL.
+
+Implements Algorithm 1 from SNS_QuanTA_Proposal.md end-to-end:
+- Supports HuggingFace CLIPModel, OpenAI/open_clip models, and lightweight dual-encoders.
+- Pre-computes frozen normalized class text prototypes per task (Text Encoder frozen).
+- Runs sequential tasks with:
+    Step A: Spectral soft projector (U_r, d_r) & pre-merged FP32 initialization
+    Step B: AMP-safe AdamW (weight_decay=0.0) + Cosine schedule + Tensor-Anchor loss
+    Step C: Lossless CPU FP32 merging + Effective Rank measurement
+    Step D: Scale-invariant input covariance collection on stratified subset D_tilde_t
+    Step E: Full T-task evaluation (populating T x T matrix for Transfer, Avg, Last, BWT)
+    Step F: Atomic Kaggle checkpoint save & CSV/JSON/Markdown export
+"""
+
+from __future__ import annotations
+
+import math
+import time
+from typing import Any, Callable, Dict, List, Optional, Sequence
+
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.utils.data import DataLoader
+
+from ..core.covariance import CovarianceCollector, SharedCovarianceRegistry
+from ..core.injector import (
+    compute_total_tensor_anchor_loss,
+    count_parameters,
+    get_adapter_layers,
+    get_sns_quanta_layers,
+)
+from ..data.mtil_datasets import MTILTaskData, build_representative_subset
+from ..utils.hardware import (
+    HardwareConfig,
+    build_grad_scaler,
+    cleanup_cuda,
+    get_amp_context,
+    get_peak_vram_mb,
+    reset_peak_vram,
+)
+from ..utils.logging_utils import ExperimentLogger
+from .checkpoint import ContinualCheckpointManager
+from .metrics import StepSpeedTracker, compute_cl_metrics, compute_effective_rank
+
+
+def _unwrap_feature_tensor(out: Any) -> torch.Tensor:
+    """Safely extract feature tensor across transformers v4/v5 and open_clip outputs."""
+    if isinstance(out, torch.Tensor):
+        return out
+    if hasattr(out, "image_embeds") and out.image_embeds is not None:
+        return out.image_embeds
+    if hasattr(out, "text_embeds") and out.text_embeds is not None:
+        return out.text_embeds
+    if hasattr(out, "pooler_output") and out.pooler_output is not None:
+        return out.pooler_output
+    if isinstance(out, (tuple, list)):
+        return out[0]
+    raise TypeError(f"Cannot extract tensor from output of type {type(out)}")
+
+
+class CLIPContinualTrainer:
+    """
+    Unified Continual Learning Trainer for CLIP (SNS-QuanTA, Vanilla QuanTA, or LoRA).
+    """
+
+    def __init__(
+        self,
+        model: nn.Module,
+        tasks: Sequence[MTILTaskData],
+        hw: HardwareConfig,
+        config: Dict[str, Any],
+        logger: ExperimentLogger,
+        text_encoder_fn: Optional[Callable[[MTILTaskData, torch.device], torch.Tensor]] = None,
+        processor: Any = None,
+        checkpoint_dir: Optional[str] = None,
+    ):
+        self.model = model
+        self.tasks = list(tasks)
+        self.hw = hw
+        self.config = config
+        self.logger = logger
+        self.processor = processor
+        self._custom_text_encoder_fn = text_encoder_fn
+
+        self.method = str(config.get("method", "sns_quanta")).lower()
+        self.mu = float(config.get("anchor_mu", 0.02)) if self.method != "lora" else 0.0
+        self.lr = float(config.get("lr", 5e-4))
+        self.weight_decay = float(config.get("weight_decay", 0.0))
+        self.epochs_per_task = int(config.get("epochs_per_task", 5))
+        self.batch_size = int(config.get("batch_size", 64))
+        self.eval_batch_size = int(config.get("eval_batch_size", 128))
+        self.num_workers = int(config.get("num_workers", 2))
+        self.warmup_ratio = float(config.get("warmup_ratio", 0.05))
+        self.max_grad_norm = float(config.get("max_grad_norm", 1.0))
+        self.cov_max_samples = int(config.get("cov_max_samples", 2048))
+        self.seed = int(config.get("seed", 42))
+        self.eigh_device = str(config.get("eigh_device", hw.recommended_eigh_device))
+        self.max_steps_per_task = config.get("max_steps_per_task", None)
+
+        # Build shared covariance registry for SNS-QuanTA
+        self.sns_layers = get_sns_quanta_layers(self.model)
+        self.adapter_layers = get_adapter_layers(self.model)
+
+        if self.method == "sns_quanta" and self.sns_layers:
+            self.registry: Optional[SharedCovarianceRegistry] = SharedCovarianceRegistry(
+                eps=float(config.get("cov_eps", 1e-6)),
+                trace_normalize=bool(config.get("trace_normalize", True)),
+                projection_mode=str(config.get("projection_mode", "soft")),
+                time_scaling=str(config.get("time_scaling", "none")),
+            )
+            self.registry.register_layers(self.sns_layers)
+            prior_beta = float(config.get("pretrained_prior_beta", 0.0))
+            if prior_beta > 0.0:
+                self.registry.init_pretrained_prior(self.sns_layers, beta=prior_beta)
+        else:
+            self.registry = None
+
+        ckpt_root = checkpoint_dir or str(self.logger.output_dir / "checkpoints")
+        self.ckpt_manager = ContinualCheckpointManager(
+            checkpoint_dir=ckpt_root,
+            keep_per_task_history=bool(config.get("keep_per_task_checkpoints", False)),
+        )
+
+        self._text_feature_cache: Dict[str, torch.Tensor] = {}
+
+    def _encode_images(self, images: torch.Tensor) -> torch.Tensor:
+        if hasattr(self.model, "get_image_features"):
+            feats = _unwrap_feature_tensor(self.model.get_image_features(pixel_values=images))
+        elif hasattr(self.model, "encode_image"):
+            feats = _unwrap_feature_tensor(self.model.encode_image(images))
+        else:
+            feats = _unwrap_feature_tensor(self.model(images))
+        return F.normalize(feats.float(), dim=-1)
+
+    def _get_logit_scale(self) -> torch.Tensor:
+        if hasattr(self.model, "logit_scale"):
+            return self.model.logit_scale.exp().clamp(max=100.0).float()
+        return torch.tensor(10.0, device=self.hw.torch_device, dtype=torch.float32)
+
+    @torch.no_grad()
+    def _get_text_features(self, task: MTILTaskData) -> torch.Tensor:
+        if task.name in self._text_feature_cache:
+            return self._text_feature_cache[task.name].to(self.hw.torch_device)
+
+        if self._custom_text_encoder_fn is not None:
+            feats = self._custom_text_encoder_fn(task, self.hw.torch_device)
+        elif hasattr(self.model, "get_text_features") and self.processor is not None:
+            prompts = task.build_prompts()
+            inputs = self.processor(text=prompts, return_tensors="pt", padding=True, truncation=True)
+            inputs = {k: v.to(self.hw.torch_device) for k, v in inputs.items()}
+            with get_amp_context(self.hw):
+                feats = _unwrap_feature_tensor(self.model.get_text_features(**inputs))
+        elif hasattr(self.model, "encode_text") and self.processor is not None:
+            prompts = task.build_prompts()
+            tokens = self.processor(prompts).to(self.hw.torch_device)
+            with get_amp_context(self.hw):
+                feats = _unwrap_feature_tensor(self.model.encode_text(tokens))
+        else:
+            raise RuntimeError(
+                "No text encoder available. Pass a HuggingFace CLIPProcessor or custom `text_encoder_fn`."
+            )
+
+        feats = F.normalize(feats.float(), dim=-1)
+        self._text_feature_cache[task.name] = feats.cpu()
+        return feats
+
+    @torch.no_grad()
+    def evaluate_task(self, task: MTILTaskData) -> float:
+        """Evaluate zero-shot / continual top-1 classification accuracy (%) on a single task."""
+        self.model.eval()
+        text_feats = self._get_text_features(task)
+        loader = DataLoader(
+            task.test_dataset,
+            batch_size=self.eval_batch_size,
+            shuffle=False,
+            num_workers=self.num_workers,
+            pin_memory=self.hw.device.startswith("cuda"),
+        )
+        correct = 0
+        total = 0
+        for images, labels in loader:
+            images = images.to(self.hw.torch_device, non_blocking=True)
+            labels = labels.to(self.hw.torch_device, non_blocking=True)
+            with get_amp_context(self.hw):
+                img_feats = self._encode_images(images)
+            logits = img_feats @ text_feats.T
+            preds = logits.argmax(dim=-1)
+            correct += int((preds == labels).sum().item())
+            total += int(labels.numel())
+        return 100.0 * correct / max(total, 1)
+
+    @torch.no_grad()
+    def _collect_task_covariance(self, task: MTILTaskData, task_idx: int) -> Dict[str, Any]:
+        """Step D: Collect trace-normalized input covariance C^(t) on stratified subset D_tilde_t."""
+        if self.registry is None or not self.sns_layers:
+            return {}
+
+        self.model.eval()
+        subset = build_representative_subset(
+            task.train_dataset,
+            max_samples=self.cov_max_samples,
+            seed=self.seed + task_idx,
+        )
+        loader = DataLoader(
+            subset,
+            batch_size=self.eval_batch_size,
+            shuffle=False,
+            num_workers=self.num_workers,
+            pin_memory=self.hw.device.startswith("cuda"),
+        )
+        with CovarianceCollector(self.registry, self.sns_layers) as collector:
+            for images, _ in loader:
+                images = images.to(self.hw.torch_device, non_blocking=True)
+                with get_amp_context(self.hw):
+                    _ = self._encode_images(images)
+            cov_stats = collector.finalize()
+        return cov_stats
+
+    def _prepare_all_layers(self, task_idx: int) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+        """Step A: Compute spectral projectors (t >= 2) and pre-merge all adapter layers."""
+        projectors_by_group: Dict[str, Any] = {}
+        spectrum_diag: Dict[str, Any] = {}
+
+        if self.registry is not None and self.sns_layers:
+            projectors_by_group, spectrum_diag = self.registry.compute_all_projectors(
+                self.sns_layers,
+                task_idx=task_idx + 1,  # 1-indexed
+                eigh_device=self.eigh_device,
+            )
+
+        for name, layer in self.adapter_layers.items():
+            if self.registry is not None and name in self.sns_layers:
+                group = self.registry.get_group_for_layer(name, layer)
+                U_r, d_r = projectors_by_group.get(group, (None, None))
+                layer.prepare_for_task(U_r_cpu=U_r, d_r_cpu=d_r)
+            else:
+                layer.prepare_for_task(None, None)
+
+        return projectors_by_group, spectrum_diag
+
+    def _merge_all_layers(self, projectors_by_group: Dict[str, Any]) -> float:
+        """Step C: Losslessly merge all layers into FP32 CPU master & compute mean Effective Rank."""
+        eranks: List[float] = []
+        for name, layer in self.adapter_layers.items():
+            if self.registry is not None and name in self.sns_layers:
+                group = self.registry.get_group_for_layer(name, layer)
+                U_r, d_r = projectors_by_group.get(group, (None, None))
+                delta_w = layer.merge_after_task(U_r_cpu=U_r, d_r_cpu=d_r)
+            else:
+                delta_w = layer.merge_after_task(None, None)
+            eranks.append(compute_effective_rank(delta_w))
+        return float(np.mean(eranks)) if eranks else 0.0
+
+    def _train_single_task(self, task: MTILTaskData) -> Dict[str, float]:
+        """Step B: Train adapter parameters on a single task with AMP + Tensor-Anchor loss."""
+        self.model.train()
+        text_feats = self._get_text_features(task)
+        logit_scale = self._get_logit_scale()
+
+        trainable_params = [p for p in self.model.parameters() if p.requires_grad]
+        optimizer = torch.optim.AdamW(
+            trainable_params,
+            lr=self.lr,
+            betas=(0.9, 0.999),
+            weight_decay=self.weight_decay,
+        )
+
+        loader = DataLoader(
+            task.train_dataset,
+            batch_size=self.batch_size,
+            shuffle=True,
+            num_workers=self.num_workers,
+            pin_memory=self.hw.device.startswith("cuda"),
+            drop_last=False,
+        )
+
+        total_steps = len(loader) * self.epochs_per_task
+        if self.max_steps_per_task is not None:
+            total_steps = min(total_steps, int(self.max_steps_per_task))
+        warmup_steps = max(1, int(total_steps * self.warmup_ratio)) if total_steps > 1 else 0
+
+        def lr_lambda(step: int) -> float:
+            if warmup_steps > 0 and step < warmup_steps:
+                return float(step + 1) / float(warmup_steps)
+            progress = float(step - warmup_steps) / float(max(1, total_steps - warmup_steps))
+            return 0.5 * (1.0 + math.cos(math.pi * min(1.0, progress)))
+
+        scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
+        scaler = build_grad_scaler(self.hw)
+        speed = StepSpeedTracker()
+        reset_peak_vram()
+
+        running_loss = 0.0
+        running_anchor = 0.0
+        steps_done = 0
+
+        for _epoch in range(self.epochs_per_task):
+            for images, labels in loader:
+                if self.max_steps_per_task is not None and steps_done >= int(self.max_steps_per_task):
+                    break
+                images = images.to(self.hw.torch_device, non_blocking=True)
+                labels = labels.to(self.hw.torch_device, non_blocking=True)
+
+                speed.start_step()
+                optimizer.zero_grad(set_to_none=True)
+
+                with get_amp_context(self.hw):
+                    img_feats = self._encode_images(images)
+                    logits = logit_scale * (img_feats @ text_feats.T)
+                    task_loss = F.cross_entropy(logits, labels)
+                    anchor_loss = compute_total_tensor_anchor_loss(self.model, self.mu)
+                    total_loss = task_loss + anchor_loss
+
+                if scaler is not None:
+                    scaler.scale(total_loss).backward()
+                    if self.max_grad_norm > 0:
+                        scaler.unscale_(optimizer)
+                        torch.nn.utils.clip_grad_norm_(trainable_params, self.max_grad_norm)
+                    scaler.step(optimizer)
+                    scaler.update()
+                else:
+                    total_loss.backward()
+                    if self.max_grad_norm > 0:
+                        torch.nn.utils.clip_grad_norm_(trainable_params, self.max_grad_norm)
+                    optimizer.step()
+
+                scheduler.step()
+                speed.end_step(batch_size=images.shape[0])
+
+                running_loss += float(task_loss.item())
+                running_anchor += float(anchor_loss.item())
+                steps_done += 1
+
+            if self.max_steps_per_task is not None and steps_done >= int(self.max_steps_per_task):
+                break
+
+        return {
+            "train_loss": running_loss / max(steps_done, 1),
+            "anchor_loss": running_anchor / max(steps_done, 1),
+            "steps": steps_done,
+            "step_ms": speed.ms_per_step,
+            "samples_per_sec": speed.samples_per_sec,
+            "peak_vram_mb": get_peak_vram_mb(),
+        }
+
+    def run(self, auto_resume: bool = True) -> Dict[str, Any]:
+        """Execute full sequential Continual Learning loop across all MTIL tasks."""
+        task_names = [t.name for t in self.tasks]
+        T = len(self.tasks)
+        acc_matrix: List[List[float]] = [[0.0] * T for _ in range(T)]
+        task_logs: List[Dict[str, Any]] = []
+        start_task_idx = 0
+
+        if auto_resume:
+            resumed = self.ckpt_manager.load_if_exists(self.model, self.registry)
+            if resumed is not None:
+                start_task_idx = resumed["last_completed_task_idx"] + 1
+                acc_matrix = resumed["acc_matrix"]
+                task_logs = resumed["task_logs"]
+                self.logger.info(
+                    f"[Auto-Resume] Restored checkpoint after Task {start_task_idx}/{T} "
+                    f"({task_names[start_task_idx - 1]}). Resuming from Task {start_task_idx + 1}."
+                )
+
+        param_stats = count_parameters(self.model)
+        self.logger.info(
+            f"Starting CLIP CL ({self.method}) on {T} tasks | "
+            f"Device={self.hw.device} ({self.hw.amp_dtype_name}) | "
+            f"Adapter layers={len(self.adapter_layers)} | Total params={param_stats['total_params']:,}"
+        )
+
+        for task_idx in range(start_task_idx, T):
+            task = self.tasks[task_idx]
+            t0 = time.perf_counter()
+            self.logger.info(f"=== Task {task_idx + 1}/{T}: {task.name} ===")
+
+            # Step A: Prepare layers with spectral soft projector
+            projectors, spec_diag = self._prepare_all_layers(task_idx)
+
+            # Step B: Train on Task t
+            train_stats = self._train_single_task(task)
+
+            # Step C: Lossless merge into FP32 master weight & compute Effective Rank
+            mean_erank = self._merge_all_layers(projectors)
+
+            # Step D: Collect trace-normalized input covariance on representative subset
+            self._collect_task_covariance(task, task_idx)
+
+            # Step E: Evaluate across all T tasks (seen & unseen -> full row of TxT matrix)
+            row_scores: List[float] = []
+            for eval_idx, eval_task in enumerate(self.tasks):
+                score = self.evaluate_task(eval_task)
+                acc_matrix[task_idx][eval_idx] = score
+                row_scores.append(score)
+
+            duration_sec = time.perf_counter() - t0
+            mean_energy = (
+                float(np.mean([d["top_energy_ratio"] for d in spec_diag.values() if d.get("active")]))
+                if any(d.get("active") for d in spec_diag.values())
+                else 0.0
+            )
+            log_entry = {
+                "task_idx": task_idx,
+                "task_name": task.name,
+                "train_loss": train_stats["train_loss"],
+                "anchor_loss": train_stats["anchor_loss"],
+                "eval_self": row_scores[task_idx],
+                "eval_mean_so_far": float(np.mean(row_scores[: task_idx + 1])),
+                "effective_rank": mean_erank,
+                "top_energy_ratio": mean_energy,
+                "step_ms": train_stats["step_ms"],
+                "peak_vram_mb": train_stats["peak_vram_mb"],
+                "duration_sec": round(duration_sec, 2),
+            }
+            task_logs.append(log_entry)
+            self.logger.info(
+                f"Task {task_idx + 1}/{T} ({task.name}) done in {duration_sec:.1f}s | "
+                f"Self Acc={row_scores[task_idx]:.2f}% | erank={mean_erank:.1f} | "
+                f"step={train_stats['step_ms']:.1f}ms | Peak VRAM={train_stats['peak_vram_mb']:.0f}MB"
+            )
+
+            # Step F: Atomic inter-task checkpoint & live report export
+            self.ckpt_manager.save(
+                model=self.model,
+                registry=self.registry,
+                last_completed_task_idx=task_idx,
+                task_names=task_names,
+                acc_matrix=acc_matrix,
+                task_logs=task_logs,
+            )
+            cleanup_cuda()
+
+        cl_metrics = compute_cl_metrics(acc_matrix)
+        cl_metrics["Mean_Effective_Rank"] = (
+            float(np.mean([d["effective_rank"] for d in task_logs])) if task_logs else 0.0
+        )
+        cl_metrics["Peak_VRAM_MB"] = (
+            float(max([d["peak_vram_mb"] for d in task_logs])) if task_logs else 0.0
+        )
+        cl_metrics["Mean_Step_Ms"] = (
+            float(np.mean([d["step_ms"] for d in task_logs])) if task_logs else 0.0
+        )
+
+        exported_files = self.logger.export_cl_report(
+            task_names=task_names,
+            acc_matrix=acc_matrix,
+            cl_metrics=cl_metrics,
+            task_logs=task_logs,
+            metadata={
+                "method": self.method,
+                "device": self.hw.device,
+                "precision": self.hw.amp_dtype_name,
+                "epochs_per_task": self.epochs_per_task,
+                "lr": self.lr,
+                "anchor_mu": self.mu,
+            },
+            prefix=f"clip_mtil_{self.method}",
+        )
+        self.logger.info(
+            f"CLIP MTIL Finished | Transfer={cl_metrics['Transfer']:.2f} | "
+            f"Avg={cl_metrics['Average']:.2f} | Last={cl_metrics['Last']:.2f} | "
+            f"BWT={cl_metrics['BWT']:.2f} | Report: {exported_files['markdown']}"
+        )
+        return {
+            "task_names": task_names,
+            "acc_matrix": acc_matrix,
+            "cl_metrics": cl_metrics,
+            "task_logs": task_logs,
+            "exported_files": exported_files,
+        }

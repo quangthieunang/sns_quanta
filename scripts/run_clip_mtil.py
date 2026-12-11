@@ -1,0 +1,198 @@
+#!/usr/bin/env python3
+"""
+Full Continual Learning Runner for CLIP ViT-B/16 on MTIL (11 Tasks, Order-I / Order-II).
+
+Supports:
+- SNS-QuanTA, Vanilla QuanTA, and Sequential LoRA baselines
+- HuggingFace CLIP (`openai/clip-vit-base-patch16`) and OpenAI/open_clip (`DecomposedMultiheadAttention`)
+- Automatic GPU precision selection (T4/P100 FP16+GradScaler; L4/A100 BF16)
+- Atomic inter-task Checkpoint & Auto-Resume for Kaggle 12h sessions
+- Automatic CSV, JSON, and Markdown report generation
+"""
+
+from __future__ import annotations
+
+import argparse
+import sys
+from pathlib import Path
+from typing import Any, Dict
+
+import torch
+import yaml
+
+ROOT_DIR = Path(__file__).resolve().parents[1]
+if str(ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(ROOT_DIR))
+
+from scripts.run_phase0_sanity import SyntheticDualEncoder, _build_synthetic_text_fn
+from src.core.injector import inject_adapters
+from src.data.mtil_datasets import MTILTaskData, SyntheticMTILDataset, build_mtil_tasks
+from src.engine.trainer_clip import CLIPContinualTrainer
+from src.utils.hardware import detect_hardware, seed_everything
+from src.utils.logging_utils import ExperimentLogger
+
+
+def load_clip_backbone(cfg: Dict[str, Any], hw):
+    backend = cfg["model"].get("backend", "huggingface").lower()
+    if backend == "huggingface":
+        from transformers import CLIPModel, CLIPProcessor
+
+        model_name = cfg["model"]["model_name"]
+        processor = CLIPProcessor.from_pretrained(model_name)
+        model = CLIPModel.from_pretrained(model_name)
+        model.to(device=hw.torch_device, dtype=hw.amp_dtype if hw.device.startswith("cuda") else torch.float32)
+        return model, processor, cfg["model"].get("prefix_filter", "vision_model")
+
+    if backend == "open_clip":
+        import open_clip
+
+        model_name = cfg["model"].get("open_clip_model", "ViT-B-16")
+        pretrained = cfg["model"].get("open_clip_pretrained", "openai")
+        model, _, _ = open_clip.create_model_and_transforms(model_name, pretrained=pretrained)
+        tokenizer = open_clip.get_tokenizer(model_name)
+        model.to(device=hw.torch_device, dtype=hw.amp_dtype if hw.device.startswith("cuda") else torch.float32)
+        return model, tokenizer, "visual"
+
+    raise ValueError(f"Unsupported CLIP backend={backend!r}")
+
+
+def main(args: argparse.Namespace) -> Dict[str, Any]:
+    with open(args.config, "r", encoding="utf-8") as f:
+        cfg = yaml.safe_load(f)
+
+    seed = args.seed if args.seed is not None else int(cfg.get("seed", 42))
+    seed_everything(seed)
+
+    method = args.method or cfg["adapter"]["method"]
+    order = args.order or cfg["data"]["order"]
+    precision = args.precision or cfg.get("precision", "auto")
+    hw = detect_hardware(precision_override=precision)
+
+    out_dir = args.output_dir or str(Path(cfg.get("output_dir", "./outputs/clip_mtil")) / f"{method}_{order}_s{seed}")
+    logger = ExperimentLogger(out_dir, experiment_name=f"clip_mtil_{method}_{order}")
+    logger.info(f"Hardware config: {hw.to_dict()}")
+
+    if args.synthetic:
+        task_names = args.tasks or ["Synth1", "Synth2", "Synth3"]
+        tasks = [
+            MTILTaskData(
+                name=tname,
+                train_dataset=SyntheticMTILDataset(num_samples=64, num_classes=5, image_size=32, seed=seed, task_offset=i),
+                test_dataset=SyntheticMTILDataset(num_samples=32, num_classes=5, image_size=32, seed=seed + 100, task_offset=i),
+                class_names=[f"cls_{c}" for c in range(5)],
+                templates=["{}"],
+            )
+            for i, tname in enumerate(task_names)
+        ]
+        model = SyntheticDualEncoder(hidden_dim=64, num_layers=2, image_size=32).to(hw.torch_device)
+        processor = None
+        text_fn = _build_synthetic_text_fn(64, seed)
+        prefix_filter = "vision_model"
+        per_dim = [4, 4, 2, 2]
+        r_null = min(16, args.r_null or 16)
+    else:
+        tasks = build_mtil_tasks(
+            order=order,
+            data_root=args.data_root or cfg["data"]["data_root"],
+            kaggle_input_map=cfg["data"].get("kaggle_input_map"),
+            subset_tasks=args.tasks or cfg["data"].get("subset_tasks"),
+            image_size=cfg["data"].get("image_size", 224),
+            download=cfg["data"].get("download", True),
+            max_train_samples=args.max_train_samples or cfg["data"].get("max_train_samples"),
+            max_test_samples=args.max_test_samples or cfg["data"].get("max_test_samples"),
+            seed=seed,
+        )
+        model, processor, prefix_filter = load_clip_backbone(cfg, hw)
+        text_fn = None
+        per_dim = cfg["adapter"]["per_dim_features"]
+        r_null = args.r_null if args.r_null is not None else cfg["adapter"]["r_null"]
+
+    damping_lambda = args.damping_lambda if args.damping_lambda is not None else cfg["adapter"]["damping_lambda"]
+    anchor_mu = args.anchor_mu if args.anchor_mu is not None else cfg["adapter"]["anchor_mu"]
+
+    inject_adapters(
+        model=model,
+        method=method,
+        target_modules=cfg["model"]["target_modules"],
+        prefix_filter=prefix_filter,
+        per_dim_features=per_dim,
+        alpha=cfg["adapter"].get("alpha", 1.0),
+        alpha_schedule=cfg["adapter"].get("alpha_schedule", "uniform"),
+        r_null=r_null,
+        damping_lambda=damping_lambda,
+        quanta_dropout=cfg["adapter"].get("quanta_dropout", 0.0),
+        lora_r=cfg["adapter"].get("lora_r", 4),
+        lora_alpha=cfg["adapter"].get("lora_alpha", 8.0),
+        lora_dropout=cfg["adapter"].get("lora_dropout", 0.0),
+        share_qkv_covariance=cfg["adapter"].get("share_qkv_covariance", True),
+        fp32_master=cfg["adapter"].get("fp32_master", True),
+        materialize_threshold=cfg["adapter"].get("materialize_threshold", 2048),
+        use_opt_einsum=cfg["adapter"].get("use_opt_einsum", True),
+    )
+
+    eigh_dev = cfg["training"].get("eigh_device", "auto")
+    if eigh_dev == "auto":
+        eigh_dev = hw.recommended_eigh_device
+
+    train_cfg = {
+        "method": method,
+        "anchor_mu": anchor_mu,
+        "lr": args.lr if args.lr is not None else cfg["training"]["lr"],
+        "weight_decay": cfg["training"].get("weight_decay", 0.0),
+        "epochs_per_task": args.epochs if args.epochs is not None else cfg["training"]["epochs_per_task"],
+        "batch_size": 16 if args.synthetic else cfg["training"]["batch_size"],
+        "eval_batch_size": 32 if args.synthetic else cfg["training"]["eval_batch_size"],
+        "num_workers": 0 if args.synthetic else cfg["training"]["num_workers"],
+        "warmup_ratio": cfg["training"].get("warmup_ratio", 0.05),
+        "max_grad_norm": cfg["training"].get("max_grad_norm", 1.0),
+        "cov_max_samples": 64 if args.synthetic else cfg["training"].get("cov_max_samples", 2048),
+        "cov_eps": cfg["training"].get("cov_eps", 1e-6),
+        "trace_normalize": cfg["adapter"].get("trace_normalize", True),
+        "projection_mode": args.projection_mode or cfg["adapter"].get("projection_mode", "soft"),
+        "time_scaling": cfg["adapter"].get("time_scaling", "none"),
+        "pretrained_prior_beta": cfg["adapter"].get("pretrained_prior_beta", 0.0),
+        "eigh_device": eigh_dev,
+        "seed": seed,
+        "keep_per_task_checkpoints": cfg["training"].get("keep_per_task_checkpoints", False),
+        "max_steps_per_task": args.max_steps or cfg["training"].get("max_steps_per_task"),
+    }
+
+    trainer = CLIPContinualTrainer(
+        model=model,
+        tasks=tasks,
+        hw=hw,
+        config=train_cfg,
+        logger=logger,
+        text_encoder_fn=text_fn,
+        processor=processor,
+    )
+    auto_resume = (not args.no_resume) and bool(cfg["training"].get("auto_resume", True))
+    return trainer.run(auto_resume=auto_resume)
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Run CLIP ViT-B/16 MTIL Continual Learning Benchmark")
+    parser.add_argument("--config", type=str, default=str(ROOT_DIR / "configs/clip_mtil.yaml"))
+    parser.add_argument("--method", type=str, choices=["sns_quanta", "vanilla_quanta", "lora"], default=None)
+    parser.add_argument("--order", type=str, choices=["order1", "order2"], default=None)
+    parser.add_argument("--tasks", nargs="+", default=None)
+    parser.add_argument("--data-root", type=str, default=None)
+    parser.add_argument("--output-dir", type=str, default=None)
+    parser.add_argument("--epochs", type=int, default=None)
+    parser.add_argument("--lr", type=float, default=None)
+    parser.add_argument("--r-null", type=int, default=None)
+    parser.add_argument("--damping-lambda", type=float, default=None)
+    parser.add_argument("--anchor-mu", type=float, default=None)
+    parser.add_argument("--projection-mode", type=str, choices=["soft", "hard", "none"], default=None)
+    parser.add_argument("--precision", type=str, default=None)
+    parser.add_argument("--seed", type=int, default=None)
+    parser.add_argument("--max-steps", type=int, default=None)
+    parser.add_argument("--max-train-samples", type=int, default=None)
+    parser.add_argument("--max-test-samples", type=int, default=None)
+    parser.add_argument("--no-resume", action="store_true")
+    parser.add_argument("--synthetic", action="store_true")
+    return parser.parse_args()
+
+
+if __name__ == "__main__":
+    main(parse_args())

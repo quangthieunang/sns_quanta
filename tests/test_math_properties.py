@@ -1,0 +1,414 @@
+"""
+Rigorous mathematical unit tests verifying every theorem and acceptance criterion
+in SNS_QuanTA_Proposal.md (Section 4.2 & Stage 1 Acceptance Criteria):
+
+1. Exact QuanTA parameter counts & einsum forward/materialization equivalence
+2. Dual-Path Auto-Dispatch forward & gradient exact equivalence
+3. Zero-shock pre-merged initialization: ||y_SNS - y_orig||_inf < 1e-5
+4. Lossless post-task merging: ||y_merged - y_unmerged||_inf < 1e-4
+5. FP32 CPU master stability vs naive BF16 drift over 11 sequential tasks
+6. Theorem 1: Exact Forward-Level Orthogonality after 100 AdamW steps + Tikhonov optimality
+7. Theorem 2: High-Rank plasticity in the complement subspace (rank >= d - r)
+8. Theorem 3: Scale-invariance of trace-normalized covariance + pad-token exclusion via attention_mask
+9. Exact equivalence of DecomposedMultiheadAttention vs nn.MultiheadAttention (< 1e-6)
+10. Exact Continual Learning metrics & valid Kaggle notebook schemas
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+import nbformat
+import pytest
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+ROOT_DIR = Path(__file__).resolve().parents[1]
+if str(ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(ROOT_DIR))
+
+from src.core.covariance import (
+    CovarianceCollector,
+    SharedCovarianceRegistry,
+    build_llava_expanded_attention_mask,
+)
+from src.core.injector import (
+    DecomposedMultiheadAttention,
+    LoRALinear,
+    inject_adapters,
+)
+from src.core.quanta_einsum import QuantaEinsumEngine, compute_quanta_param_count
+from src.core.sns_quanta_layer import SNSQuanTALinear
+from src.engine.metrics import compute_cl_metrics, compute_effective_rank, compute_text_generation_metrics
+
+
+def test_quanta_param_counts_match_proposal():
+    """Verify exact parameter counts from Proposal Section 5.2."""
+    # CLIP ViT-B/16: d=768, factorization [8, 6, 4, 4] -> 5,760 params/layer (0.13824M across 24 layers)
+    assert compute_quanta_param_count([8, 6, 4, 4]) == 5_760
+    assert compute_quanta_param_count([8, 6, 4, 4]) * 24 == 138_240
+
+    # LLaVA-1.5-7B: d=4096, factorization [16, 8, 8, 4] -> 43,008 params/layer (2.752512M across 64 layers)
+    assert compute_quanta_param_count([16, 8, 8, 4]) == 43_008
+    assert compute_quanta_param_count([16, 8, 8, 4]) * 64 == 2_752_512
+
+
+def test_einsum_forward_matches_materialized_matrix_and_fallback():
+    """Verify opt_einsum contraction, sequential fallback, and F.linear(x, W_mat) agree to < 1e-5."""
+    torch.manual_seed(0)
+    per_dim = [4, 4, 2, 2]  # d = 64
+    engine = QuantaEinsumEngine(per_dim)
+    tensors = [torch.randn(shape, dtype=torch.float32) * 0.3 for shape in engine.tensor_shapes]
+    x = torch.randn(19, 64, dtype=torch.float32)
+    x_reshaped = x.reshape(19, *per_dim)
+
+    y_opt = engine.contract_input(x_reshaped, tensors, use_opt_einsum=True).reshape(19, 64)
+    y_seq = engine.contract_input(x_reshaped, tensors, use_opt_einsum=False).reshape(19, 64)
+    w_opt = engine.materialize_matrix(tensors, use_opt_einsum=True)
+    w_seq = engine.materialize_matrix(tensors, use_opt_einsum=False)
+    y_mat = F.linear(x, w_opt)
+
+    assert (y_opt - y_seq).abs().max().item() < 1e-5
+    assert (w_opt - w_seq).abs().max().item() < 1e-5
+    assert (y_opt - y_mat).abs().max().item() < 1e-5
+
+
+def test_dual_path_auto_dispatch_matches_outputs_and_gradients():
+    """Verify Path A (opt_einsum) and Path B (materialize-then-GEMM) match in forward and backward."""
+    torch.manual_seed(7)
+    base = nn.Linear(64, 64)
+    layer_a = SNSQuanTALinear.from_linear(base, per_dim_features=[4, 4, 2, 2], materialize_threshold=10000)
+    layer_b = SNSQuanTALinear.from_linear(base, per_dim_features=[4, 4, 2, 2], materialize_threshold=1)
+
+    torch.manual_seed(123)
+    layer_a.prepare_for_task(None, None)
+    torch.manual_seed(123)
+    layer_b.prepare_for_task(None, None)
+
+    # Perturb trainable tensors identically so delta != 0
+    with torch.no_grad():
+        for k in layer_a.quanta_weights:
+            noise = torch.randn_like(layer_a.quanta_weights[k]) * 0.05
+            layer_a.quanta_weights[k].add_(noise)
+            layer_b.quanta_weights[k].add_(noise)
+
+    x = torch.randn(8, 5, 64)
+    ya = layer_a(x)
+    yb = layer_b(x)
+    assert (ya - yb).abs().max().item() < 1e-5
+
+    ya.pow(2).mean().backward()
+    yb.pow(2).mean().backward()
+    for k in layer_a.quanta_weights:
+        ga = layer_a.quanta_weights[k].grad
+        gb = layer_b.quanta_weights[k].grad
+        assert (ga - gb).abs().max().item() < 1e-5
+
+
+def test_zero_shock_initialization_task1_and_task2():
+    """Stage 1 Criterion 1: ||y_SNS - y_orig||_inf < 1e-5 at initialization for Task 1 and Task t>=2."""
+    torch.manual_seed(42)
+    base = nn.Linear(64, 64)
+    x = torch.randn(12, 7, 64)
+    y_orig = base(x).detach()
+
+    sns = SNSQuanTALinear.from_linear(base, per_dim_features=[4, 4, 2, 2], alpha=1.25)
+
+    # Task 1 (P_0 = I)
+    sns.prepare_for_task(None, None)
+    y_t1 = sns(x).detach()
+    assert (y_t1 - y_orig).abs().max().item() < 1e-5
+    assert sns.tensor_anchor_loss().item() == pytest.approx(0.0, abs=1e-7)
+    sns.merge_after_task(None, None)
+
+    # Task 2 with non-trivial spectral soft projector (U_r, d_r)
+    q, _ = torch.linalg.qr(torch.randn(64, 16))
+    d_r = torch.linspace(0.95, 0.2, 16)
+    sns.prepare_for_task(q, d_r)
+    y_t2 = sns(x).detach()
+    assert (y_t2 - y_orig).abs().max().item() < 1e-5
+    assert sns.tensor_anchor_loss().item() == pytest.approx(0.0, abs=1e-7)
+
+
+def test_lossless_post_task_merging():
+    """Stage 1 Criterion 2: ||y_merged - y_unmerged||_inf < 1e-4 after training and merging."""
+    torch.manual_seed(99)
+    base = nn.Linear(64, 64)
+    sns = SNSQuanTALinear.from_linear(base, per_dim_features=[4, 4, 2, 2], alpha=1.0)
+
+    q, _ = torch.linalg.qr(torch.randn(64, 16))
+    d_r = torch.linspace(0.9, 0.3, 16)
+    sns.prepare_for_task(q, d_r)
+
+    opt = torch.optim.AdamW(sns.quanta_weights.parameters(), lr=1e-2, weight_decay=0.0)
+    x_train = torch.randn(16, 64)
+    y_target = torch.randn(16, 64)
+    for _ in range(15):
+        opt.zero_grad()
+        loss = F.mse_loss(sns(x_train), y_target) + 0.01 * sns.tensor_anchor_loss()
+        loss.backward()
+        opt.step()
+
+    x_eval = torch.randn(24, 5, 64)
+    with torch.no_grad():
+        y_unmerged = sns(x_eval).clone()
+        sns.merge_after_task(q, d_r)
+        assert sns.is_merged is True
+        assert sns.U_r is None and sns.d_r is None
+        y_merged = sns(x_eval).clone()
+
+    assert (y_merged - y_unmerged).abs().max().item() < 1e-4
+
+
+def test_theorem1_exact_forward_orthogonality_after_100_adamw_steps_and_tikhonov():
+    """
+    Theorem 1 & Stage 1 Criterion 3:
+    After 100 AdamW steps (with momentum, adaptive scaling, and even non-zero WD!),
+    verify exact spectral attenuation along every eigenvector u_i:
+        ||Delta_W u_i||_2 / ||Delta_T u_i||_2 == lambda / (sigma_i + lambda)
+    Verify exact Tikhonov optimality: Delta_W (C_r + lambda I) == lambda Delta_T.
+    Verify hard projection gives exact zero leakage (< 1e-6).
+    """
+    torch.manual_seed(2026)
+    d_in, r = 64, 16
+    lam = 0.75
+
+    # Construct synthetic cumulative covariance with realistic rapid spectral decay
+    q, _ = torch.linalg.qr(torch.randn(d_in, d_in))
+    evals_true = torch.cat([torch.linspace(20.0, 1.0, r), torch.linspace(0.05, 0.001, d_in - r)])
+    c_cum = q @ torch.diag(evals_true) @ q.T
+
+    sns = SNSQuanTALinear(d_in, d_in, per_dim_features=[4, 4, 2, 2], alpha=1.0, r_null=r, damping_lambda=lam)
+    reg = SharedCovarianceRegistry(projection_mode="soft", trace_normalize=False)
+    reg.register_layers({"layer": sns})
+    reg._c_cum["layer"].copy_(c_cum)
+
+    U_r, d_r, diag = reg.compute_projector("layer", r_null=r, damping_lambda=lam, task_idx=2)
+    sigma_r = torch.tensor(diag["eigenvalues_top16"], dtype=torch.float32)
+
+    sns.prepare_for_task(U_r, d_r)
+    # Deliberately enable AdamW momentum + non-zero weight decay to prove immunity to optimizer distortion!
+    opt = torch.optim.AdamW(sns.quanta_weights.parameters(), lr=2e-2, betas=(0.9, 0.999), weight_decay=0.05)
+    for _ in range(100):
+        opt.zero_grad()
+        x = torch.randn(16, d_in)
+        target = torch.randn(16, d_in)
+        loss = F.mse_loss(sns(x), target)
+        loss.backward()
+        opt.step()
+
+    with torch.no_grad():
+        delta_T = sns.alpha * (
+            sns.materialize_operator_fp32_cpu(use_anchor=False)
+            - sns.materialize_operator_fp32_cpu(use_anchor=True)
+        )
+        delta_W = sns.get_effective_delta_w(U_r, d_r)
+
+        # Check exact attenuation ratio along every protected eigenvector u_i
+        for i in range(r):
+            u_i = U_r[:, i]
+            expected_ratio = (lam / (sigma_r[i] + lam)).item()
+            norm_dw = torch.norm(delta_W @ u_i).item()
+            norm_dt = torch.norm(delta_T @ u_i).item()
+            assert norm_dt > 1e-4
+            assert abs((norm_dw / norm_dt) - expected_ratio) < 1e-5
+
+        # Check Tikhonov first-order optimality: Delta_W (C_r + lam * I) == lam * Delta_T
+        C_r = U_r @ torch.diag(sigma_r) @ U_r.T
+        lhs = delta_W @ (C_r + lam * torch.eye(d_in))
+        rhs = lam * delta_T
+        rel_err = torch.norm(lhs - rhs) / torch.norm(rhs)
+        assert rel_err.item() < 1e-5
+
+    # Verify hard projection (lambda -> 0+) gives zero leakage
+    sns.merge_after_task(U_r, d_r)
+    reg_hard = SharedCovarianceRegistry(projection_mode="hard", trace_normalize=False)
+    reg_hard.register_layers({"layer": sns})
+    reg_hard._c_cum["layer"].copy_(c_cum)
+    U_h, d_h, _ = reg_hard.compute_projector("layer", r_null=r, damping_lambda=0.0)
+    sns.prepare_for_task(U_h, d_h)
+    with torch.no_grad():
+        for p in sns.quanta_weights.values():
+            p.add_(torch.randn_like(p) * 0.2)
+        dw_hard = sns.get_effective_delta_w(U_h, d_h)
+        max_leak = torch.norm(dw_hard @ U_h, dim=0).max().item()
+        assert max_leak < 1e-5
+
+
+def test_theorem2_high_rank_plasticity_vs_lora():
+    """Theorem 2: SNS-QuanTA achieves rank >= d - r (high erank), breaking LoRA's low-rank ceiling."""
+    torch.manual_seed(11)
+    d, r_null = 64, 16
+    sns = SNSQuanTALinear(d, d, per_dim_features=[4, 4, 2, 2], r_null=r_null, damping_lambda=0.5)
+    q, _ = torch.linalg.qr(torch.randn(d, r_null))
+    d_hard = torch.ones(r_null)
+    d_soft = torch.full((r_null,), 0.8)
+
+    # Soft projection -> full rank d
+    sns.prepare_for_task(q, d_soft)
+    with torch.no_grad():
+        for p in sns.quanta_weights.values():
+            p.add_(torch.randn_like(p) * 0.1)
+    dw_soft = sns.merge_after_task(q, d_soft)
+    assert int(torch.linalg.matrix_rank(dw_soft).item()) == d
+    erank_soft = compute_effective_rank(dw_soft)
+    assert erank_soft > 25.0  # Far beyond LoRA r=4 or r=8
+
+    # Hard projection -> rank == d - r_null
+    sns.prepare_for_task(q, d_hard)
+    with torch.no_grad():
+        for p in sns.quanta_weights.values():
+            p.add_(torch.randn_like(p) * 0.1)
+    dw_hard = sns.merge_after_task(q, d_hard)
+    assert int(torch.linalg.matrix_rank(dw_hard, tol=1e-4).item()) == d - r_null
+
+    # Compare against LoRA r=4 ceiling
+    lora = LoRALinear(d, d, r=4, lora_alpha=8.0)
+    lora.prepare_for_task()
+    with torch.no_grad():
+        lora.lora_B.add_(torch.randn_like(lora.lora_B) * 0.1)
+    dw_lora = lora.merge_after_task()
+    assert compute_effective_rank(dw_lora) <= 4.01
+
+
+def test_theorem3_scale_invariance_and_attention_mask_pad_exclusion():
+    """
+    Theorem 3 & Edge Case 3:
+    1. Trace-normalized covariance is invariant to positive scaling x -> c * x, with tr(C_hat) == d_in.
+    2. Padding tokens (mask == 0) even with extreme magnitudes (1e4) have ZERO effect on C^(t).
+    3. LLaVA expanded_attention_mask accurately expands <image> into 576 valid tokens.
+    """
+    torch.manual_seed(5)
+    d_in = 32
+    layer = SNSQuanTALinear(d_in, d_in, per_dim_features=[4, 2, 2, 2], shared_input_group="blk0._qkv")
+
+    # 1. Scale invariance check
+    x_valid = torch.randn(4, 10, d_in)
+    reg1 = SharedCovarianceRegistry(trace_normalize=True, eps=1e-8)
+    reg1.register_layers({"q": layer})
+    with CovarianceCollector(reg1, {"q": layer}) as col1:
+        _ = layer(x_valid)
+        stats1 = col1.finalize()
+
+    reg2 = SharedCovarianceRegistry(trace_normalize=True, eps=1e-8)
+    reg2.register_layers({"q": layer})
+    with CovarianceCollector(reg2, {"q": layer}) as col2:
+        _ = layer(x_valid * 17.5)
+        stats2 = col2.finalize()
+
+    c1 = reg1.get_c_cum("blk0._qkv")
+    c2 = reg2.get_c_cum("blk0._qkv")
+    assert abs(stats1["blk0._qkv"]["normalized_trace"] - d_in) < 1e-3
+    assert abs(stats2["blk0._qkv"]["normalized_trace"] - d_in) < 1e-3
+    assert (c1 - c2).abs().max().item() < 1e-4
+
+    # 2. Adversarial padding exclusion check
+    x_padded = torch.zeros(4, 15, d_in)
+    x_padded[:, :10, :] = x_valid
+    x_padded[:, 10:, :] = 1e4  # Massive garbage padding activations
+    mask = torch.zeros(4, 15, dtype=torch.bool)
+    mask[:, :10] = True
+
+    reg_masked = SharedCovarianceRegistry(trace_normalize=True, eps=1e-8)
+    reg_masked.register_layers({"q": layer})
+    with CovarianceCollector(reg_masked, {"q": layer}) as col_m:
+        col_m.set_current_mask(mask)
+        _ = layer(x_padded)
+        col_m.finalize()
+
+    assert (reg_masked.get_c_cum("blk0._qkv") - c1).abs().max().item() < 1e-5
+
+    # 3. LLaVA expanded_attention_mask check (1 image token -> 576 valid tokens)
+    input_ids = torch.tensor([[1, 32000, 10, 11, 0, 0], [1, 32000, 10, 0, 0, 0]])
+    attn_mask = torch.tensor([[1, 1, 1, 1, 0, 0], [1, 1, 1, 0, 0, 0]])
+    exp_mask = build_llava_expanded_attention_mask(
+        input_ids, attn_mask, image_token_index=32000, num_image_tokens=576
+    )
+    assert exp_mask.shape == (2, 6 - 1 + 576)
+    assert int(exp_mask[0].sum().item()) == 576 + 3
+    assert int(exp_mask[1].sum().item()) == 576 + 2
+    assert not exp_mask[0, -1].item()
+    assert not exp_mask[1, -3:].any().item()
+
+
+def test_fp32_master_eliminates_bf16_sequential_drift():
+    """Ablation 6 verification: FP32 CPU master avoids BF16 rounding drift over 11 sequential tasks."""
+    torch.manual_seed(3)
+    base = nn.Linear(64, 64, dtype=torch.bfloat16)
+    layer_fp32 = SNSQuanTALinear.from_linear(base, per_dim_features=[4, 4, 2, 2], fp32_master=True)
+    layer_bf16 = SNSQuanTALinear.from_linear(base, per_dim_features=[4, 4, 2, 2], fp32_master=False)
+
+    w_ref = base.weight.detach().float().clone()
+    for _ in range(11):
+        # Zero update per task (T == S): ideal weight must remain W_0 exactly!
+        layer_fp32.prepare_for_task(None, None)
+        layer_fp32.merge_after_task(None, None)
+
+        layer_bf16.prepare_for_task(None, None)
+        layer_bf16.merge_after_task(None, None)
+
+    err_fp32 = (layer_fp32._w_master_cpu - w_ref).abs().max().item()
+    err_bf16 = (layer_bf16.weight.float() - w_ref).abs().max().item()
+    assert err_fp32 < 1e-6
+    assert err_fp32 <= err_bf16
+
+
+def test_decomposed_multihead_attention_exact_equivalence():
+    """Edge Case 1: DecomposedMultiheadAttention matches nn.MultiheadAttention within < 1e-6."""
+    torch.manual_seed(21)
+    for batch_first in (True, False):
+        mha = nn.MultiheadAttention(embed_dim=64, num_heads=4, dropout=0.0, batch_first=batch_first)
+        mha.eval()
+        decomp = DecomposedMultiheadAttention(mha)
+        decomp.eval()
+
+        x = torch.randn(3, 10, 64) if batch_first else torch.randn(10, 3, 64)
+        attn_mask = torch.triu(torch.ones((10, 10), dtype=torch.bool), diagonal=1)
+        key_pad = torch.tensor([[False] * 8 + [True, True], [False] * 10, [False] * 6 + [True] * 4])
+
+        y_orig, _ = mha(x, x, x, attn_mask=attn_mask, key_padding_mask=key_pad, need_weights=False)
+        y_dec, _ = decomp(x, x, x, attn_mask=attn_mask, key_padding_mask=key_pad, need_weights=False)
+        assert (y_orig - y_dec).abs().max().item() < 1e-6
+
+
+def test_cl_metrics_and_text_metrics_exact():
+    """Verify exact Transfer, Average, PostAverage, Last, BWT, and VQA/F1 calculations."""
+    # T = 3 accuracy matrix A[i][t]
+    mat = [
+        [80.0, 50.0, 40.0],
+        [75.0, 90.0, 45.0],
+        [70.0, 85.0, 95.0],
+    ]
+    m = compute_cl_metrics(mat)
+    # Transfer_1 = 50, Transfer_2 = (40 + 45)/2 = 42.5 -> mean = 46.25
+    assert m["Transfer"] == pytest.approx(46.25, abs=1e-6)
+    # Last = (70 + 85 + 95) / 3 = 83.3333...
+    assert m["Last"] == pytest.approx(250.0 / 3.0, abs=1e-6)
+    # Average = mean of all 9 entries = 630 / 9 = 70.0
+    assert m["Average"] == pytest.approx(70.0, abs=1e-6)
+    # BWT = ((70 - 80) + (85 - 90)) / 2 = -7.5
+    assert m["BWT"] == pytest.approx(-7.5, abs=1e-6)
+    # Forgetting = ((80 - 70) + (90 - 85)) / 2 = 7.5
+    assert m["Forgetting"] == pytest.approx(7.5, abs=1e-6)
+
+    tm = compute_text_generation_metrics(
+        predictions=["(A) Paris", "The answer is 42"],
+        references=["A", "42"],
+        metric_type="accuracy",
+    )
+    assert tm["accuracy"] == pytest.approx(100.0, abs=1e-6)
+
+
+def test_kaggle_notebooks_are_valid_nbformat():
+    """Ensure both Kaggle .ipynb notebooks pass nbformat schema validation."""
+    nb_dir = ROOT_DIR / "notebooks"
+    for nb_name in ("kaggle_clip_mtil.ipynb", "kaggle_llava_mcl.ipynb"):
+        nb_path = nb_dir / nb_name
+        assert nb_path.is_file()
+        with open(nb_path, "r", encoding="utf-8") as f:
+            nb = nbformat.read(f, as_version=4)
+        nbformat.validate(nb)
+        assert len(nb.cells) >= 4

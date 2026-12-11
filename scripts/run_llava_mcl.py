@@ -1,0 +1,313 @@
+#!/usr/bin/env python3
+"""
+Full Continual Learning Runner for LLaVA-1.5-7B on MLLM-DCL (5 Domains) & UCIT (6 Tasks).
+
+Engineered for Kaggle T4x2 (2x16GB FP16 + GradScaler) and A100/L4 (BF16):
+- Shards LLaVA-1.5-7B across T4x2 with `device_map="auto"` and reserved activation headroom
+- Enables gradient checkpointing + input-require-grads to prevent OOM
+- Injects SNS-QuanTA (`16-8-8-4`, 2.75M params) into LLM `q_proj, v_proj` while freezing
+  Vision Tower (CLIP ViT-L/14) & Multimodal Projector
+- Collects valid visual+text token covariance (strictly excluding padding tokens) in CPU FP32
+- Atomic inter-task Checkpoint & Auto-Resume + CSV/JSON/Markdown reporting
+"""
+
+from __future__ import annotations
+
+import argparse
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any, Dict, List
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+import yaml
+
+ROOT_DIR = Path(__file__).resolve().parents[1]
+if str(ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(ROOT_DIR))
+
+from src.core.injector import inject_adapters
+from src.data.mllm_datasets import (
+    LLaVACollator,
+    MLLMTaskSpec,
+    SyntheticMLLMDataset,
+    load_mllm_benchmark,
+)
+from src.engine.trainer_llava import LLaVAContinualTrainer
+from src.utils.hardware import build_llava_max_memory, detect_hardware, seed_everything
+from src.utils.logging_utils import ExperimentLogger
+
+
+class SyntheticLLaVAModel(nn.Module):
+    """
+    Lightweight multimodal CausalLM mimicking LLaVA's exact module structure:
+    - frozen `vision_tower` + `multi_modal_projector` producing `visual_tokens` embeddings
+    - `language_model` with `q_proj`, `k_proj`, `v_proj`, `o_proj` adapted by SNS-QuanTA
+    - exact sequence length expansion `(L_vis + L_text)` to verify `expanded_attention_mask`
+    """
+
+    def __init__(self, vocab_size: int = 128, hidden_dim: int = 64, visual_tokens: int = 4, num_layers: int = 2):
+        super().__init__()
+        self.vocab_size = vocab_size
+        self.hidden_dim = hidden_dim
+        self.visual_tokens = visual_tokens
+
+        self.vision_tower = nn.Conv2d(3, hidden_dim, kernel_size=8, stride=8)  # 16x16 -> 2x2 = 4 visual tokens
+        self.multi_modal_projector = nn.Linear(hidden_dim, hidden_dim)
+
+        self.language_model = nn.Module()
+        self.language_model.embed_tokens = nn.Embedding(vocab_size, hidden_dim)
+        layers = nn.ModuleList()
+        for _ in range(num_layers):
+            layer = nn.Module()
+            layer.norm = nn.LayerNorm(hidden_dim)
+            attn = nn.Module()
+            attn.q_proj = nn.Linear(hidden_dim, hidden_dim, bias=False)
+            attn.k_proj = nn.Linear(hidden_dim, hidden_dim, bias=False)
+            attn.v_proj = nn.Linear(hidden_dim, hidden_dim, bias=False)
+            attn.o_proj = nn.Linear(hidden_dim, hidden_dim, bias=False)
+            layer.self_attn = attn
+            layers.append(layer)
+        self.language_model.layers = layers
+        self.language_model.lm_head = nn.Linear(hidden_dim, vocab_size, bias=False)
+
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        attention_mask: torch.Tensor = None,
+        pixel_values: torch.Tensor = None,
+        labels: torch.Tensor = None,
+    ):
+        txt_emb = self.language_model.embed_tokens(input_ids)  # (B, L_txt, D)
+        if pixel_values is not None:
+            vis = self.vision_tower(pixel_values).flatten(2).transpose(1, 2)  # (B, L_vis, D)
+            vis = self.multi_modal_projector(vis)
+            x = torch.cat([vis, txt_emb], dim=1)  # (B, L_vis + L_txt, D)
+            n_vis = vis.shape[1]
+        else:
+            x = txt_emb
+            n_vis = 0
+
+        for layer in self.language_model.layers:
+            h = layer.norm(x)
+            q = layer.self_attn.q_proj(h)
+            k = layer.self_attn.k_proj(h)
+            v = layer.self_attn.v_proj(h)
+            scores = torch.matmul(q, k.transpose(-2, -1)) / (self.hidden_dim ** 0.5)
+            out = torch.matmul(torch.softmax(scores, dim=-1), v)
+            x = x + layer.self_attn.o_proj(out)
+
+        text_hidden = x[:, n_vis:, :]
+        logits = self.language_model.lm_head(text_hidden)
+        loss = None
+        if labels is not None:
+            shift_logits = logits[:, :-1, :].contiguous()
+            shift_labels = labels[:, 1:].contiguous()
+            loss = F.cross_entropy(
+                shift_logits.view(-1, self.vocab_size),
+                shift_labels.view(-1),
+                ignore_index=-100,
+            )
+        return SimpleNamespace(loss=loss, logits=logits)
+
+
+def _synthetic_collate(batch: List[Dict[str, Any]]) -> Dict[str, Any]:
+    return {
+        "input_ids": torch.stack([b["input_ids"] for b in batch]),
+        "attention_mask": torch.stack([b["attention_mask"] for b in batch]),
+        "expanded_attention_mask": torch.stack([b["expanded_attention_mask"] for b in batch]),
+        "labels": torch.stack([b["labels"] for b in batch]),
+        "pixel_values": torch.stack([b["pixel_values"] for b in batch]),
+        "references": [b["reference"] for b in batch],
+    }
+
+
+def load_llava_model_and_processor(cfg: Dict[str, Any], hw):
+    from transformers import AutoProcessor, LlavaForConditionalGeneration
+
+    model_name = cfg["model"]["model_name"]
+    processor = AutoProcessor.from_pretrained(model_name)
+    if processor.tokenizer.pad_token is None:
+        processor.tokenizer.pad_token = processor.tokenizer.eos_token
+
+    reserve_gb = float(cfg["model"].get("reserve_vram_gb_per_gpu", 2.0))
+    max_memory = build_llava_max_memory(hw, reserve_gb=reserve_gb)
+    device_map = cfg["model"].get("device_map", "auto") if hw.num_gpus > 0 else None
+
+    model = LlavaForConditionalGeneration.from_pretrained(
+        model_name,
+        torch_dtype=hw.amp_dtype if hw.device.startswith("cuda") else torch.float32,
+        device_map=device_map,
+        max_memory=max_memory,
+        low_cpu_mem_usage=True,
+    )
+
+    if cfg["model"].get("gradient_checkpointing", True):
+        model.config.use_cache = False
+        if hasattr(model, "gradient_checkpointing_enable"):
+            model.gradient_checkpointing_enable()
+        if hasattr(model, "enable_input_require_grads"):
+            model.enable_input_require_grads()
+
+    return model, processor
+
+
+def main(args: argparse.Namespace) -> Dict[str, Any]:
+    with open(args.config, "r", encoding="utf-8") as f:
+        cfg = yaml.safe_load(f)
+
+    seed = args.seed if args.seed is not None else int(cfg.get("seed", 42))
+    seed_everything(seed)
+
+    benchmark = args.benchmark or cfg["data"]["benchmark"]
+    method = args.method or cfg["adapter"]["method"]
+    precision = args.precision or cfg.get("precision", "auto")
+    hw = detect_hardware(precision_override=precision)
+
+    out_dir = args.output_dir or str(
+        Path(cfg.get("output_dir", "./outputs/llava_mcl")) / f"{benchmark}_{method}_s{seed}"
+    )
+    logger = ExperimentLogger(out_dir, experiment_name=f"llava_{benchmark}_{method}")
+    logger.info(f"Hardware config: {hw.to_dict()}")
+
+    if args.synthetic:
+        task_names = args.tasks or ["SynthDomain1", "SynthDomain2"]
+        tasks = [
+            MLLMTaskSpec(
+                name=tname,
+                train_dataset=SyntheticMLLMDataset(num_samples=32, vocab_size=128, seq_len=16, visual_tokens=4, seed=seed, task_id=i),
+                eval_dataset=SyntheticMLLMDataset(num_samples=16, vocab_size=128, seq_len=16, visual_tokens=4, seed=seed + 50, task_id=i),
+                metric_type="accuracy",
+            )
+            for i, tname in enumerate(task_names)
+        ]
+        model = SyntheticLLaVAModel(vocab_size=128, hidden_dim=64, visual_tokens=4, num_layers=2).to(hw.torch_device)
+        processor = None
+        train_collator = _synthetic_collate
+        eval_collator = _synthetic_collate
+        per_dim = [4, 4, 2, 2]
+        r_null = min(16, args.r_null or 16)
+        eval_mode = "teacher_forcing"
+    else:
+        task_map_key = "mllm_dcl_tasks" if benchmark.lower() in ("mllm_dcl", "mllm-dcl", "dcl") else "ucit_tasks"
+        tasks = load_mllm_benchmark(
+            benchmark=benchmark,
+            task_configs=cfg["data"][task_map_key],
+            image_roots=cfg["data"].get("image_roots"),
+            subset_tasks=args.tasks or cfg["data"].get("subset_tasks"),
+            max_train_samples=args.max_train_samples or cfg["data"].get("max_train_samples"),
+            max_eval_samples=args.max_eval_samples or cfg["data"].get("max_eval_samples"),
+            seed=seed,
+        )
+        model, processor = load_llava_model_and_processor(cfg, hw)
+        img_tok_idx = int(getattr(model.config, "image_token_index", cfg["model"].get("image_token_index", 32000)))
+        num_img_toks = int(cfg["model"].get("num_image_tokens", 576))
+        max_len = int(cfg["data"].get("max_length", 1024))
+
+        train_collator = LLaVACollator(
+            processor=processor,
+            max_length=max_len,
+            image_token_index=img_tok_idx,
+            num_image_tokens=num_img_toks,
+            is_eval=False,
+        )
+        eval_collator = LLaVACollator(
+            processor=processor,
+            max_length=max_len,
+            image_token_index=img_tok_idx,
+            num_image_tokens=num_img_toks,
+            is_eval=True,
+        )
+        per_dim = cfg["adapter"]["per_dim_features"]
+        r_null = args.r_null if args.r_null is not None else cfg["adapter"]["r_null"]
+        eval_mode = cfg["training"].get("eval_mode", "generate")
+
+    damping_lambda = args.damping_lambda if args.damping_lambda is not None else cfg["adapter"]["damping_lambda"]
+    anchor_mu = args.anchor_mu if args.anchor_mu is not None else cfg["adapter"]["anchor_mu"]
+
+    inject_adapters(
+        model=model,
+        method=method,
+        target_modules=cfg["model"]["target_modules"],
+        prefix_filter=cfg["model"].get("prefix_filter", "language_model"),
+        per_dim_features=per_dim,
+        alpha=cfg["adapter"].get("alpha", 1.0),
+        alpha_schedule=cfg["adapter"].get("alpha_schedule", "uniform"),
+        r_null=r_null,
+        damping_lambda=damping_lambda,
+        quanta_dropout=cfg["adapter"].get("quanta_dropout", 0.0),
+        lora_r=cfg["adapter"].get("lora_r", 4),
+        lora_alpha=cfg["adapter"].get("lora_alpha", 8.0),
+        lora_dropout=cfg["adapter"].get("lora_dropout", 0.0),
+        share_qkv_covariance=cfg["adapter"].get("share_qkv_covariance", True),
+        fp32_master=cfg["adapter"].get("fp32_master", True),
+        materialize_threshold=cfg["adapter"].get("materialize_threshold", 2048),
+        use_opt_einsum=cfg["adapter"].get("use_opt_einsum", True),
+    )
+
+    train_cfg = {
+        "method": method,
+        "anchor_mu": anchor_mu,
+        "lr": args.lr if args.lr is not None else cfg["training"]["lr"],
+        "weight_decay": cfg["training"].get("weight_decay", 0.0),
+        "epochs_per_task": args.epochs if args.epochs is not None else cfg["training"]["epochs_per_task"],
+        "micro_batch_size": 4 if args.synthetic else cfg["training"]["micro_batch_size"],
+        "grad_accum_steps": 2 if args.synthetic else cfg["training"]["grad_accum_steps"],
+        "eval_batch_size": 4 if args.synthetic else cfg["training"]["eval_batch_size"],
+        "num_workers": 0 if args.synthetic else cfg["training"]["num_workers"],
+        "warmup_ratio": cfg["training"].get("warmup_ratio", 0.03),
+        "max_grad_norm": cfg["training"].get("max_grad_norm", 1.0),
+        "cov_max_samples": 32 if args.synthetic else cfg["training"].get("cov_max_samples", 512),
+        "cov_eps": cfg["training"].get("cov_eps", 1e-6),
+        "trace_normalize": cfg["adapter"].get("trace_normalize", True),
+        "projection_mode": args.projection_mode or cfg["adapter"].get("projection_mode", "soft"),
+        "time_scaling": cfg["adapter"].get("time_scaling", "none"),
+        "eigh_device": cfg["training"].get("eigh_device", "cpu"),
+        "max_new_tokens": cfg["training"].get("max_new_tokens", 32),
+        "eval_mode": eval_mode,
+        "seed": seed,
+        "keep_per_task_checkpoints": cfg["training"].get("keep_per_task_checkpoints", False),
+        "max_steps_per_task": args.max_steps or cfg["training"].get("max_steps_per_task"),
+    }
+
+    trainer = LLaVAContinualTrainer(
+        model=model,
+        tasks=tasks,
+        hw=hw,
+        config=train_cfg,
+        logger=logger,
+        train_collator=train_collator,
+        eval_collator=eval_collator,
+        processor=processor,
+    )
+    auto_resume = (not args.no_resume) and bool(cfg["training"].get("auto_resume", True))
+    return trainer.run(auto_resume=auto_resume)
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Run LLaVA-1.5-7B MCL Benchmark (MLLM-DCL / UCIT)")
+    parser.add_argument("--config", type=str, default=str(ROOT_DIR / "configs/llava_mcl.yaml"))
+    parser.add_argument("--benchmark", type=str, choices=["mllm_dcl", "ucit"], default=None)
+    parser.add_argument("--method", type=str, choices=["sns_quanta", "vanilla_quanta", "lora"], default=None)
+    parser.add_argument("--tasks", nargs="+", default=None)
+    parser.add_argument("--output-dir", type=str, default=None)
+    parser.add_argument("--epochs", type=int, default=None)
+    parser.add_argument("--lr", type=float, default=None)
+    parser.add_argument("--r-null", type=int, default=None)
+    parser.add_argument("--damping-lambda", type=float, default=None)
+    parser.add_argument("--anchor-mu", type=float, default=None)
+    parser.add_argument("--projection-mode", type=str, choices=["soft", "hard", "none"], default=None)
+    parser.add_argument("--precision", type=str, default=None)
+    parser.add_argument("--seed", type=int, default=None)
+    parser.add_argument("--max-steps", type=int, default=None)
+    parser.add_argument("--max-train-samples", type=int, default=None)
+    parser.add_argument("--max-eval-samples", type=int, default=None)
+    parser.add_argument("--no-resume", action="store_true")
+    parser.add_argument("--synthetic", action="store_true")
+    return parser.parse_args()
+
+
+if __name__ == "__main__":
+    main(parse_args())

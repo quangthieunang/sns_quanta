@@ -1,0 +1,446 @@
+"""
+MTIL (Multi-Task Incremental Learning) 11-dataset loader for CLIP ViT-B/16.
+
+Supports:
+- Order-I (Alphabetical) and Order-II (Random) from ZSCL / KeepLoRA / Proposal Section 6.2.
+- Automatic path lookup in `/kaggle/input/*` before falling back to `torchvision` auto-download.
+- Deterministic stratified train/test splitting for datasets lacking official splits
+  (Caltech101, EuroSAT, SUN397) and RGB conversion for grayscale datasets (MNIST).
+- Standard CLIP zero-shot prompt templates per dataset.
+- Stratified representative subset sampling (<= 2,048 images/task) for C^(t) estimation.
+"""
+
+from __future__ import annotations
+
+import os
+from collections import defaultdict
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
+import numpy as np
+import torch
+from PIL import Image
+from torch.utils.data import Dataset, Subset
+from torchvision import datasets, transforms
+
+MTIL_ORDER_I: List[str] = [
+    "Aircraft",
+    "Caltech101",
+    "CIFAR100",
+    "DTD",
+    "EuroSAT",
+    "Flowers",
+    "Food",
+    "MNIST",
+    "OxfordPet",
+    "StanfordCars",
+    "SUN397",
+]
+
+MTIL_ORDER_II: List[str] = [
+    "StanfordCars",
+    "Food",
+    "MNIST",
+    "OxfordPet",
+    "Flowers",
+    "SUN397",
+    "Aircraft",
+    "Caltech101",
+    "DTD",
+    "EuroSAT",
+    "CIFAR100",
+]
+
+MTIL_TEMPLATES: Dict[str, List[str]] = {
+    "Aircraft": ["a photo of a {}, a type of aircraft."],
+    "Caltech101": ["a photo of a {}."],
+    "CIFAR100": ["a photo of a {}."],
+    "DTD": ["a photo of a {} texture."],
+    "EuroSAT": ["a centered satellite photo of {}."],
+    "Flowers": ["a photo of a {}, a type of flower."],
+    "Food": ["a photo of {}, a type of food."],
+    "MNIST": ["a photo of the number: \"{}\"."],
+    "OxfordPet": ["a photo of a {}, a type of pet."],
+    "StanfordCars": ["a photo of a {}."],
+    "SUN397": ["a photo of a {}."],
+}
+
+# Common Kaggle dataset slugs for auto-discovery under /kaggle/input/
+DEFAULT_KAGGLE_SLUGS: Dict[str, List[str]] = {
+    "Aircraft": ["fgvc-aircraft", "aircraft", "mtil-datasets/Aircraft"],
+    "Caltech101": ["caltech101", "caltech-101", "mtil-datasets/Caltech101"],
+    "CIFAR100": ["cifar100", "cifar-100", "mtil-datasets/CIFAR100"],
+    "DTD": ["dtd", "describable-textures-dataset", "mtil-datasets/DTD"],
+    "EuroSAT": ["eurosat", "eurosat-dataset", "mtil-datasets/EuroSAT"],
+    "Flowers": ["flowers102", "oxford-102-flower-pytorch", "mtil-datasets/Flowers"],
+    "Food": ["food101", "food-101", "mtil-datasets/Food"],
+    "MNIST": ["mnist", "mtil-datasets/MNIST"],
+    "OxfordPet": ["oxford-iiit-pet", "oxfordpet", "mtil-datasets/OxfordPet"],
+    "StanfordCars": ["stanford-cars-dataset", "stanford-cars", "mtil-datasets/StanfordCars"],
+    "SUN397": ["sun397", "mtil-datasets/SUN397"],
+}
+
+
+def get_mtil_task_order(order: str = "order1", subset_tasks: Optional[Sequence[str]] = None) -> List[str]:
+    if subset_tasks:
+        return list(subset_tasks)
+    order_l = order.lower()
+    if order_l in ("order1", "order-i", "order_1", "alphabetical"):
+        return list(MTIL_ORDER_I)
+    if order_l in ("order2", "order-ii", "order_2", "random"):
+        return list(MTIL_ORDER_II)
+    raise ValueError(f"Unknown MTIL order={order!r}. Use 'order1' or 'order2'.")
+
+
+def _to_rgb(img: Any) -> Image.Image:
+    if isinstance(img, Image.Image):
+        return img.convert("RGB")
+    return img
+
+
+def build_clip_transforms(image_size: int = 224, is_train: bool = True) -> transforms.Compose:
+    """Standard OpenAI CLIP ViT-B/16 image transforms (RGB-safe for MNIST/Caltech)."""
+    mean = (0.48145466, 0.4578275, 0.40821073)
+    std = (0.26862954, 0.26130258, 0.27577711)
+    if is_train:
+        return transforms.Compose(
+            [
+                transforms.Lambda(_to_rgb),
+                transforms.RandomResizedCrop(
+                    image_size, scale=(0.8, 1.0), interpolation=transforms.InterpolationMode.BICUBIC
+                ),
+                transforms.RandomHorizontalFlip(),
+                transforms.ToTensor(),
+                transforms.Normalize(mean=mean, std=std),
+            ]
+        )
+    return transforms.Compose(
+        [
+            transforms.Lambda(_to_rgb),
+            transforms.Resize(image_size, interpolation=transforms.InterpolationMode.BICUBIC),
+            transforms.CenterCrop(image_size),
+            transforms.ToTensor(),
+            transforms.Normalize(mean=mean, std=std),
+        ]
+    )
+
+
+class TransformSubset(Dataset):
+    """Subset wrapper that applies its own transform cleanly (e.g., train vs eval split)."""
+
+    def __init__(self, base_dataset: Dataset, indices: Sequence[int], transform: Optional[Callable] = None):
+        self.base_dataset = base_dataset
+        self.indices = list(indices)
+        self.transform = transform
+
+    def __len__(self) -> int:
+        return len(self.indices)
+
+    def __getitem__(self, idx: int) -> Tuple[Any, int]:
+        img, label = self.base_dataset[self.indices[idx]]
+        if self.transform is not None:
+            img = self.transform(img)
+        return img, int(label)
+
+
+def _extract_labels(dataset: Dataset) -> List[int]:
+    """Fast label extraction without loading images when metadata attributes exist."""
+    for attr in ("targets", "_labels", "labels"):
+        if hasattr(dataset, attr):
+            vals = getattr(dataset, attr)
+            if vals is not None and len(vals) == len(dataset):
+                return [int(v) for v in vals]
+    if hasattr(dataset, "y"):
+        vals = getattr(dataset, "y")
+        if vals is not None and len(vals) == len(dataset):
+            return [int(v) for v in vals]
+    if isinstance(dataset, Subset):
+        parent_labels = _extract_labels(dataset.dataset)
+        return [parent_labels[i] for i in dataset.indices]
+    if isinstance(dataset, TransformSubset):
+        parent_labels = _extract_labels(dataset.base_dataset)
+        return [parent_labels[i] for i in dataset.indices]
+    if hasattr(dataset, "samples"):
+        return [int(s[1]) for s in dataset.samples]
+    return [int(dataset[i][1]) for i in range(len(dataset))]
+
+
+def _stratified_split_indices(labels: Sequence[int], train_ratio: float = 0.8, seed: int = 42) -> Tuple[List[int], List[int]]:
+    rng = np.random.default_rng(seed)
+    by_class: Dict[int, List[int]] = defaultdict(list)
+    for idx, y in enumerate(labels):
+        by_class[int(y)].append(idx)
+
+    train_idx: List[int] = []
+    test_idx: List[int] = []
+    for cls_id in sorted(by_class.keys()):
+        cls_indices = by_class[cls_id]
+        rng.shuffle(cls_indices)
+        n_train = max(1, int(round(len(cls_indices) * train_ratio)))
+        if n_train >= len(cls_indices) and len(cls_indices) > 1:
+            n_train = len(cls_indices) - 1
+        train_idx.extend(cls_indices[:n_train])
+        test_idx.extend(cls_indices[n_train:])
+    return train_idx, test_idx
+
+
+def build_representative_subset(
+    dataset: Dataset,
+    max_samples: int = 2048,
+    seed: int = 42,
+) -> Dataset:
+    """
+    Build a stratified representative subset D_tilde_t of size <= max_samples
+    for estimating C^(t) (Proposal Section 6.2).
+    """
+    n = len(dataset)
+    if max_samples <= 0 or n <= max_samples:
+        return dataset
+
+    rng = np.random.default_rng(seed)
+    labels = _extract_labels(dataset)
+    by_class: Dict[int, List[int]] = defaultdict(list)
+    for idx, y in enumerate(labels):
+        by_class[int(y)].append(idx)
+
+    num_classes = max(len(by_class), 1)
+    per_class = max(1, max_samples // num_classes)
+    selected: List[int] = []
+    leftover: List[int] = []
+
+    for cls_id in sorted(by_class.keys()):
+        cls_indices = list(by_class[cls_id])
+        rng.shuffle(cls_indices)
+        take = min(per_class, len(cls_indices))
+        selected.extend(cls_indices[:take])
+        leftover.extend(cls_indices[take:])
+
+    if len(selected) < max_samples and leftover:
+        rng.shuffle(leftover)
+        selected.extend(leftover[: max_samples - len(selected)])
+    elif len(selected) > max_samples:
+        rng.shuffle(selected)
+        selected = selected[:max_samples]
+
+    return Subset(dataset, sorted(selected))
+
+
+@dataclass
+class MTILTaskData:
+    name: str
+    train_dataset: Dataset
+    test_dataset: Dataset
+    class_names: List[str]
+    templates: List[str]
+
+    def build_prompts(self) -> List[str]:
+        template = self.templates[0] if self.templates else "a photo of a {}."
+        return [template.format(c.replace("_", " ")) for c in self.class_names]
+
+
+def resolve_dataset_root(
+    task_name: str,
+    data_root: str = "./data",
+    kaggle_input_map: Optional[Dict[str, str]] = None,
+) -> Tuple[Path, bool]:
+    """
+    Resolve where a dataset lives:
+    1. Explicit path in `kaggle_input_map[task_name]`
+    2. Auto-discovered directory under `/kaggle/input/<slug>`
+    3. Local `data_root` (download=True allowed)
+
+    Returns:
+        (resolved_path, is_preloaded_kaggle_path)
+    """
+    if kaggle_input_map and task_name in kaggle_input_map:
+        p = Path(kaggle_input_map[task_name])
+        if p.exists():
+            return p, True
+
+    kaggle_base = Path("/kaggle/input")
+    if kaggle_base.exists():
+        for slug in DEFAULT_KAGGLE_SLUGS.get(task_name, [task_name.lower()]):
+            cand = kaggle_base / slug
+            if cand.exists():
+                return cand, True
+
+    local_dir = Path(data_root) / task_name
+    local_dir.mkdir(parents=True, exist_ok=True)
+    return local_dir, False
+
+
+def _try_load_imagefolder_pair(
+    root: Path,
+    train_transform: Callable,
+    eval_transform: Callable,
+    task_name: str,
+) -> Optional[MTILTaskData]:
+    """Support pre-organized Kaggle folders containing `train/` and `test/` (or `val/`)."""
+    train_dir = root / "train"
+    test_dir = root / "test" if (root / "test").is_dir() else root / "val"
+    if train_dir.is_dir() and test_dir.is_dir():
+        train_ds = datasets.ImageFolder(str(train_dir), transform=train_transform)
+        test_ds = datasets.ImageFolder(str(test_dir), transform=eval_transform)
+        return MTILTaskData(
+            name=task_name,
+            train_dataset=train_ds,
+            test_dataset=test_ds,
+            class_names=list(train_ds.classes),
+            templates=MTIL_TEMPLATES.get(task_name, ["a photo of a {}."]),
+        )
+    return None
+
+
+def load_single_mtil_task(
+    task_name: str,
+    data_root: str = "./data",
+    kaggle_input_map: Optional[Dict[str, str]] = None,
+    image_size: int = 224,
+    download: bool = True,
+    max_train_samples: Optional[int] = None,
+    max_test_samples: Optional[int] = None,
+    seed: int = 42,
+) -> MTILTaskData:
+    """Load one MTIL dataset cleanly with automatic Kaggle mapping or torchvision download."""
+    train_tf = build_clip_transforms(image_size=image_size, is_train=True)
+    eval_tf = build_clip_transforms(image_size=image_size, is_train=False)
+    root, is_kaggle_ro = resolve_dataset_root(task_name, data_root=data_root, kaggle_input_map=kaggle_input_map)
+    allow_dl = download and (not is_kaggle_ro)
+
+    # First check if Kaggle input is already structured as ImageFolder (train/ + test/)
+    if is_kaggle_ro:
+        folder_task = _try_load_imagefolder_pair(root, train_tf, eval_tf, task_name)
+        if folder_task is not None:
+            return _maybe_cap_task(folder_task, max_train_samples, max_test_samples, seed)
+
+    templates = MTIL_TEMPLATES.get(task_name, ["a photo of a {}."])
+    root_str = str(root)
+
+    if task_name == "Aircraft":
+        train_ds = datasets.FGVCAircraft(root=root_str, split="trainval", download=allow_dl, transform=train_tf)
+        test_ds = datasets.FGVCAircraft(root=root_str, split="test", download=allow_dl, transform=eval_tf)
+        classes = list(train_ds.classes)
+    elif task_name == "CIFAR100":
+        train_ds = datasets.CIFAR100(root=root_str, train=True, download=allow_dl, transform=train_tf)
+        test_ds = datasets.CIFAR100(root=root_str, train=False, download=allow_dl, transform=eval_tf)
+        classes = list(train_ds.classes)
+    elif task_name == "DTD":
+        train_ds = datasets.DTD(root=root_str, split="train", download=allow_dl, transform=train_tf)
+        test_ds = datasets.DTD(root=root_str, split="test", download=allow_dl, transform=eval_tf)
+        classes = list(train_ds.classes)
+    elif task_name == "Flowers":
+        train_ds = datasets.Flowers102(root=root_str, split="train", download=allow_dl, transform=train_tf)
+        test_ds = datasets.Flowers102(root=root_str, split="test", download=allow_dl, transform=eval_tf)
+        classes = [f"flower class {i}" for i in range(102)]
+    elif task_name == "Food":
+        train_ds = datasets.Food101(root=root_str, split="train", download=allow_dl, transform=train_tf)
+        test_ds = datasets.Food101(root=root_str, split="test", download=allow_dl, transform=eval_tf)
+        classes = list(train_ds.classes)
+    elif task_name == "MNIST":
+        train_ds = datasets.MNIST(root=root_str, train=True, download=allow_dl, transform=train_tf)
+        test_ds = datasets.MNIST(root=root_str, train=False, download=allow_dl, transform=eval_tf)
+        classes = [str(i) for i in range(10)]
+    elif task_name == "OxfordPet":
+        train_ds = datasets.OxfordIIITPet(root=root_str, split="trainval", download=allow_dl, transform=train_tf)
+        test_ds = datasets.OxfordIIITPet(root=root_str, split="test", download=allow_dl, transform=eval_tf)
+        classes = list(train_ds.classes)
+    elif task_name == "StanfordCars":
+        train_ds = datasets.StanfordCars(root=root_str, split="train", download=allow_dl, transform=train_tf)
+        test_ds = datasets.StanfordCars(root=root_str, split="test", download=allow_dl, transform=eval_tf)
+        classes = list(train_ds.classes)
+    elif task_name in ("Caltech101", "EuroSAT", "SUN397"):
+        if task_name == "Caltech101":
+            full_ds = datasets.Caltech101(root=root_str, download=allow_dl)
+            classes = list(full_ds.categories)
+        elif task_name == "EuroSAT":
+            full_ds = datasets.EuroSAT(root=root_str, download=allow_dl)
+            classes = list(full_ds.classes)
+        else:
+            full_ds = datasets.SUN397(root=root_str, download=allow_dl)
+            classes = list(full_ds.classes)
+        labels = _extract_labels(full_ds)
+        tr_idx, te_idx = _stratified_split_indices(labels, train_ratio=0.8, seed=seed)
+        train_ds = TransformSubset(full_ds, tr_idx, transform=train_tf)
+        test_ds = TransformSubset(full_ds, te_idx, transform=eval_tf)
+    else:
+        raise ValueError(f"Unsupported MTIL task_name={task_name!r}")
+
+    task = MTILTaskData(
+        name=task_name,
+        train_dataset=train_ds,
+        test_dataset=test_ds,
+        class_names=classes,
+        templates=templates,
+    )
+    return _maybe_cap_task(task, max_train_samples, max_test_samples, seed)
+
+
+def _maybe_cap_task(
+    task: MTILTaskData,
+    max_train_samples: Optional[int],
+    max_test_samples: Optional[int],
+    seed: int,
+) -> MTILTaskData:
+    if max_train_samples is not None and max_train_samples > 0:
+        task.train_dataset = build_representative_subset(task.train_dataset, max_train_samples, seed=seed)
+    if max_test_samples is not None and max_test_samples > 0:
+        task.test_dataset = build_representative_subset(task.test_dataset, max_test_samples, seed=seed + 1)
+    return task
+
+
+def build_mtil_tasks(
+    order: str = "order1",
+    data_root: str = "./data",
+    kaggle_input_map: Optional[Dict[str, str]] = None,
+    subset_tasks: Optional[Sequence[str]] = None,
+    image_size: int = 224,
+    download: bool = True,
+    max_train_samples: Optional[int] = None,
+    max_test_samples: Optional[int] = None,
+    seed: int = 42,
+) -> List[MTILTaskData]:
+    task_names = get_mtil_task_order(order=order, subset_tasks=subset_tasks)
+    return [
+        load_single_mtil_task(
+            task_name=tname,
+            data_root=data_root,
+            kaggle_input_map=kaggle_input_map,
+            image_size=image_size,
+            download=download,
+            max_train_samples=max_train_samples,
+            max_test_samples=max_test_samples,
+            seed=seed,
+        )
+        for tname in task_names
+    ]
+
+
+class SyntheticMTILDataset(Dataset):
+    """
+    Lightweight synthetic image classification dataset for offline smoke tests & CI.
+    Each class has a distinct deterministic visual pattern so models genuinely learn!
+    """
+
+    def __init__(
+        self,
+        num_samples: int = 64,
+        num_classes: int = 5,
+        image_size: int = 32,
+        seed: int = 42,
+        task_offset: int = 0,
+    ):
+        g = torch.Generator().manual_seed(seed + task_offset * 1000)
+        self.num_classes = num_classes
+        self.labels = [i % num_classes for i in range(num_samples)]
+        # Create separable class prototypes in pixel space
+        protos = torch.randn(num_classes, 3, image_size, image_size, generator=g) * 0.8
+        noise = torch.randn(num_samples, 3, image_size, image_size, generator=g) * 0.25
+        self.images = torch.stack([protos[y] + noise[i] for i, y in enumerate(self.labels)], dim=0)
+        self.targets = list(self.labels)
+
+    def __len__(self) -> int:
+        return len(self.labels)
+
+    def __getitem__(self, idx: int) -> Tuple[torch.Tensor, int]:
+        return self.images[idx], self.labels[idx]

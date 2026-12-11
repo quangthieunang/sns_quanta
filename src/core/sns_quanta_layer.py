@@ -1,0 +1,462 @@
+"""
+Core SNSQuanTALinear layer implementing Spectral Input Null-Space QuanTA.
+
+Implements all three mathematical pillars from SNS_QuanTA_Proposal.md:
+1. Scale-Invariant Soft Input Null-Space Projection in O(d_in * r) on GPU:
+       x_proj = x - ((x @ U_r) * d_r) @ U_r.T
+2. Pre-merged Initialization & Lossless Weight Merging (0% inference overhead):
+       W'_{t-1} = W_{t-1} - alpha * (S_t - (S_t @ U_r) * d_r @ U_r.T)
+       y = W'_{t-1} x + alpha * T_{theta, t}(x_proj)
+       W_t = W_{t-1} + alpha * (Delta_T_t - (Delta_T_t @ U_r) * d_r @ U_r.T)
+   with CPU FP32 master weight (`_w_master_cpu`) eliminating FP16/BF16 rounding drift.
+3. Tensor-Anchor Regularization computed directly on local gate tensors:
+       L_anchor = (mu / 2) * sum_alpha || T^{(alpha)} - S^{(alpha)} ||_F^2
+
+Also supports:
+- Dual-Path Auto-Dispatch: for large token counts M >= materialize_threshold (e.g. LLaVA),
+  materializes T_full with autograd intact and dispatches a single Tensor Core GEMM.
+- Vanilla QuanTA mode (no null-space projection) & Hard Projection ablation mode.
+- FP16 + GradScaler (T4/P100) and BF16 (L4/A100) mixed-precision compatibility:
+  trainable gate tensors always remain FP32 while base weights and projectors run in model dtype.
+"""
+
+from __future__ import annotations
+
+import math
+from math import prod
+from typing import Dict, List, Optional, Sequence, Tuple
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from .quanta_einsum import QuantaEinsumEngine
+
+
+def auto_factorize_dim(dim: int, num_dims: int = 4) -> List[int]:
+    """
+    Return standard QuanTA factorizations for common Transformer hidden sizes,
+    or a balanced near-equal factorization whose product >= dim.
+    """
+    presets: Dict[Tuple[int, int], List[int]] = {
+        (768, 4): [8, 6, 4, 4],
+        (1024, 4): [8, 8, 4, 4],
+        (4096, 4): [16, 8, 8, 4],
+        (4096, 3): [16, 16, 16],
+        (512, 4): [8, 4, 4, 4],
+        (256, 4): [4, 4, 4, 4],
+        (128, 4): [4, 4, 4, 2],
+        (64, 4): [4, 4, 2, 2],
+        (32, 4): [4, 2, 2, 2],
+        (16, 4): [2, 2, 2, 2],
+    }
+    if (dim, num_dims) in presets:
+        return list(presets[(dim, num_dims)])
+
+    # Greedy prime factorization into `num_dims` balanced factors if exact
+    factors = [1] * num_dims
+    rem = dim
+    p = 2
+    primes: List[int] = []
+    while p * p <= rem:
+        while rem % p == 0:
+            primes.append(p)
+            rem //= p
+        p += 1
+    if rem > 1:
+        primes.append(rem)
+
+    for prime in sorted(primes, reverse=True):
+        min_idx = min(range(num_dims), key=lambda i: factors[i])
+        factors[min_idx] *= prime
+    factors.sort(reverse=True)
+    if prod(factors) == dim and all(f >= 2 for f in factors):
+        return factors
+
+    # Fallback: ceiling root
+    root = max(2, math.ceil(dim ** (1.0 / num_dims)))
+    return [root] * num_dims
+
+
+class SNSQuanTALinear(nn.Linear):
+    """
+    Architecture-agnostic drop-in replacement for `nn.Linear` implementing SNS-QuanTA.
+    """
+
+    def __init__(
+        self,
+        in_features: int,
+        out_features: int,
+        per_dim_features: Optional[Sequence[int]] = None,
+        alpha: float = 1.0,
+        r_null: int = 192,
+        damping_lambda: float = 1.0,
+        quanta_dropout: float = 0.0,
+        bias: bool = True,
+        shared_input_group: Optional[str] = None,
+        fp32_master: bool = True,
+        materialize_threshold: int = 2048,
+        use_opt_einsum: bool = True,
+        device=None,
+        dtype=None,
+    ):
+        super().__init__(in_features, out_features, bias=bias, device=device, dtype=dtype)
+
+        if per_dim_features is None:
+            per_dim_features = auto_factorize_dim(max(in_features, out_features), num_dims=4)
+        self.per_dim_features: Tuple[int, ...] = tuple(int(d) for d in per_dim_features)
+        self.N: int = len(self.per_dim_features)
+        self.total_features: int = prod(self.per_dim_features)
+        if self.total_features < max(in_features, out_features):
+            raise ValueError(
+                f"prod(per_dim_features)={self.total_features} must be >= "
+                f"max(in_features={in_features}, out_features={out_features})."
+            )
+
+        self.alpha: float = float(alpha)
+        self.r_null: int = int(r_null)
+        self.damping_lambda: float = float(damping_lambda)
+        self.shared_input_group: Optional[str] = shared_input_group
+        self.fp32_master: bool = bool(fp32_master)
+        self.materialize_threshold: int = int(materialize_threshold)
+        self.use_opt_einsum: bool = bool(use_opt_einsum)
+
+        self.quanta_dropout = nn.Dropout(p=quanta_dropout) if quanta_dropout > 0.0 else nn.Identity()
+
+        # Shared einsum engine cached per factorization
+        self.einsum_engine = QuantaEinsumEngine.get_shared(self.per_dim_features)
+        self.axis_pairs: List[Tuple[int, int]] = self.einsum_engine.axis_pairs
+        self._gate_keys: List[str] = [f"{d1}_{d2}" for d1, d2 in self.axis_pairs]
+
+        # 1. Master FP32 weight strictly on CPU RAM (prevents FP16/BF16 drift across tasks)
+        self._w_master_cpu: torch.Tensor = (
+            self.weight.detach().to(device="cpu", dtype=torch.float32).clone()
+        )
+
+        # 2. Trainable QuanTA tensors {T^(a)} (always FP32 for AMP GradScaler stability)
+        #    and frozen anchor tensors {S^(a)} (FP32 non-persistent buffers)
+        self.quanta_weights = nn.ParameterDict()
+        for key, shape in zip(self._gate_keys, self.einsum_engine.tensor_shapes):
+            param = nn.Parameter(
+                torch.empty(shape, device=self.weight.device, dtype=torch.float32),
+                requires_grad=True,
+            )
+            self.quanta_weights[key] = param
+            self.register_buffer(
+                f"anchor_{key}",
+                torch.empty(shape, device=self.weight.device, dtype=torch.float32),
+                persistent=False,
+            )
+
+        # 3. GPU Soft-Projector buffers (O(d_in * r)) — None at Task 1 or when merged
+        self.register_buffer("U_r", None, persistent=False)
+        self.register_buffer("d_r", None, persistent=False)
+
+        # Freeze base linear parameters
+        self.weight.requires_grad = False
+        if self.bias is not None:
+            self.bias.requires_grad = False
+
+        # Start in merged mode (pure nn.Linear) until prepare_for_task() is called
+        self.is_merged: bool = True
+        self._init_quanta_tensors_and_anchors()
+
+    @classmethod
+    def from_linear(
+        cls,
+        linear: nn.Linear,
+        per_dim_features: Optional[Sequence[int]] = None,
+        alpha: float = 1.0,
+        r_null: int = 192,
+        damping_lambda: float = 1.0,
+        quanta_dropout: float = 0.0,
+        shared_input_group: Optional[str] = None,
+        fp32_master: bool = True,
+        materialize_threshold: int = 2048,
+        use_opt_einsum: bool = True,
+    ) -> "SNSQuanTALinear":
+        """Wrap an existing `nn.Linear` without altering its weights or device/dtype."""
+        layer = cls(
+            in_features=linear.in_features,
+            out_features=linear.out_features,
+            per_dim_features=per_dim_features,
+            alpha=alpha,
+            r_null=r_null,
+            damping_lambda=damping_lambda,
+            quanta_dropout=quanta_dropout,
+            bias=linear.bias is not None,
+            shared_input_group=shared_input_group,
+            fp32_master=fp32_master,
+            materialize_threshold=materialize_threshold,
+            use_opt_einsum=use_opt_einsum,
+            device=linear.weight.device,
+            dtype=linear.weight.dtype,
+        )
+        with torch.no_grad():
+            layer.weight.data.copy_(linear.weight.data)
+            if linear.bias is not None and layer.bias is not None:
+                layer.bias.data.copy_(linear.bias.data)
+            layer.sync_master_from_weight()
+        return layer
+
+    @torch.no_grad()
+    def sync_master_from_weight(self) -> None:
+        """Synchronize CPU FP32 master copy from current `self.weight`."""
+        self._w_master_cpu = self.weight.detach().to(device="cpu", dtype=torch.float32).clone()
+
+    @torch.no_grad()
+    def _init_quanta_tensors_and_anchors(self) -> None:
+        """Initialize {T^(a)} with Kaiming uniform (matched to quanta.py) and copy to {S^(a)}."""
+        for key in self._gate_keys:
+            param = self.quanta_weights[key]
+            s0, s1, s2, s3 = param.shape
+            nn.init.kaiming_uniform_(
+                param.view(s0 * s1, s2 * s3),
+                a=math.sqrt(5),
+                nonlinearity="linear",
+            )
+            anchor = getattr(self, f"anchor_{key}")
+            anchor.copy_(param.detach())
+
+    def _ordered_gate_tensors(
+        self,
+        use_anchor: bool = False,
+        device: Optional[torch.device] = None,
+        dtype: Optional[torch.dtype] = None,
+    ) -> List[torch.Tensor]:
+        tensors: List[torch.Tensor] = []
+        for key in self._gate_keys:
+            t = getattr(self, f"anchor_{key}") if use_anchor else self.quanta_weights[key]
+            if device is not None or dtype is not None:
+                t = t.to(device=device if device is not None else t.device, dtype=dtype if dtype is not None else t.dtype)
+            tensors.append(t)
+        return tensors
+
+    @torch.no_grad()
+    def materialize_operator_fp32_cpu(self, use_anchor: bool = False) -> torch.Tensor:
+        """Materialize full `(out_features, in_features)` QuanTA matrix in FP32 on CPU."""
+        tensors = self._ordered_gate_tensors(
+            use_anchor=use_anchor, device=torch.device("cpu"), dtype=torch.float32
+        )
+        full_mat = self.einsum_engine.materialize_matrix(tensors, use_opt_einsum=self.use_opt_einsum)
+        return full_mat[: self.out_features, : self.in_features].contiguous()
+
+    @staticmethod
+    def _apply_right_projector(
+        mat: torch.Tensor,
+        U_r: Optional[torch.Tensor],
+        d_r: Optional[torch.Tensor],
+    ) -> torch.Tensor:
+        """Compute `mat @ P` where `P = I - U_r diag(d_r) U_r^T` in O(d_out * d_in * r)."""
+        if U_r is None or d_r is None:
+            return mat
+        proj_part = ((mat @ U_r) * d_r) @ U_r.transpose(0, 1)
+        return mat - proj_part
+
+    @torch.no_grad()
+    def prepare_for_task(
+        self,
+        U_r_cpu: Optional[torch.Tensor] = None,
+        d_r_cpu: Optional[torch.Tensor] = None,
+    ) -> None:
+        """
+        Prepare layer for training Task t:
+        1. Re-initialize {T^(a)} and copy frozen anchors {S^(a)} = {T^(a)}.
+        2. Pre-merge -alpha * S_t * P_{t-1} into base weight W'_{t-1}.
+        3. Upload lightweight (U_r, d_r) buffers to GPU in `self.weight.dtype`.
+        """
+        if not self.is_merged:
+            raise RuntimeError(
+                "SNSQuanTALinear.prepare_for_task() called while layer is unmerged. "
+                "Call merge_after_task() before starting a new task."
+            )
+
+        self._init_quanta_tensors_and_anchors()
+        device = self.weight.device
+        w_dtype = self.weight.dtype
+
+        if U_r_cpu is not None and d_r_cpu is not None:
+            U_r_f32 = U_r_cpu.to(device="cpu", dtype=torch.float32)
+            d_r_f32 = d_r_cpu.to(device="cpu", dtype=torch.float32)
+            self.U_r = U_r_f32.to(device=device, dtype=w_dtype)
+            self.d_r = d_r_f32.to(device=device, dtype=w_dtype)
+        else:
+            U_r_f32, d_r_f32 = None, None
+            self.U_r = None
+            self.d_r = None
+
+        S_full_cpu = self.materialize_operator_fp32_cpu(use_anchor=True)
+        S_proj_cpu = self._apply_right_projector(S_full_cpu, U_r_f32, d_r_f32)
+
+        if self.fp32_master:
+            W_prime_cpu = self._w_master_cpu - self.alpha * S_proj_cpu
+            self.weight.data.copy_(W_prime_cpu.to(device=device, dtype=w_dtype))
+        else:
+            # Ablation mode: in-place merging in working precision (e.g., BF16/FP16)
+            self.weight.data.sub_((self.alpha * S_proj_cpu).to(device=device, dtype=w_dtype))
+
+        for param in self.quanta_weights.values():
+            param.requires_grad = True
+        self.weight.requires_grad = False
+        self.is_merged = False
+
+    @torch.no_grad()
+    def get_effective_delta_w(
+        self,
+        U_r_cpu: Optional[torch.Tensor] = None,
+        d_r_cpu: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """
+        Compute exact effective task update Delta_W_t = alpha * (T_theta - S) * P_{t-1}
+        in FP32 on CPU. Useful for merging and diagnostic analysis (Effective Rank, Interference).
+        """
+        T_full = self.materialize_operator_fp32_cpu(use_anchor=False)
+        S_full = self.materialize_operator_fp32_cpu(use_anchor=True)
+        delta_T = T_full - S_full
+
+        if U_r_cpu is None and self.U_r is not None:
+            U_r_f32 = self.U_r.detach().to(device="cpu", dtype=torch.float32)
+            d_r_f32 = self.d_r.detach().to(device="cpu", dtype=torch.float32)
+        elif U_r_cpu is not None and d_r_cpu is not None:
+            U_r_f32 = U_r_cpu.to(device="cpu", dtype=torch.float32)
+            d_r_f32 = d_r_cpu.to(device="cpu", dtype=torch.float32)
+        else:
+            U_r_f32, d_r_f32 = None, None
+
+        return self.alpha * self._apply_right_projector(delta_T, U_r_f32, d_r_f32)
+
+    @torch.no_grad()
+    def merge_after_task(
+        self,
+        U_r_cpu: Optional[torch.Tensor] = None,
+        d_r_cpu: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """
+        Losslessly merge trained task update into FP32 CPU master weight, update GPU weight,
+        clear projector buffers, and switch to pure nn.Linear mode (0% inference overhead).
+
+        Returns:
+            delta_W (torch.Tensor): The exact merged weight delta `(out_features, in_features)` on CPU FP32.
+        """
+        if self.is_merged:
+            return torch.zeros(self.out_features, self.in_features, dtype=torch.float32)
+
+        delta_W = self.get_effective_delta_w(U_r_cpu=U_r_cpu, d_r_cpu=d_r_cpu)
+        device = self.weight.device
+        w_dtype = self.weight.dtype
+
+        if self.fp32_master:
+            self._w_master_cpu.add_(delta_W)
+            self.weight.data.copy_(self._w_master_cpu.to(device=device, dtype=w_dtype))
+        else:
+            # In-place ablation mode: add back alpha * T_theta * P_{t-1} onto W'_{t-1}
+            T_full = self.materialize_operator_fp32_cpu(use_anchor=False)
+            U_r_f32 = (
+                U_r_cpu.to(device="cpu", dtype=torch.float32)
+                if U_r_cpu is not None
+                else (self.U_r.detach().to(device="cpu", dtype=torch.float32) if self.U_r is not None else None)
+            )
+            d_r_f32 = (
+                d_r_cpu.to(device="cpu", dtype=torch.float32)
+                if d_r_cpu is not None
+                else (self.d_r.detach().to(device="cpu", dtype=torch.float32) if self.d_r is not None else None)
+            )
+            T_proj = self.alpha * self._apply_right_projector(T_full, U_r_f32, d_r_f32)
+            self.weight.data.add_(T_proj.to(device=device, dtype=w_dtype))
+            self._w_master_cpu = self.weight.detach().to(device="cpu", dtype=torch.float32).clone()
+
+        self.U_r = None
+        self.d_r = None
+        self.is_merged = True
+        return delta_W
+
+    def tensor_anchor_loss(self) -> torch.Tensor:
+        """Compute 0.5 * sum_a || T^(a) - S^(a) ||_F^2 directly on local gate tensors in FP32."""
+        loss = self.weight.new_zeros((), dtype=torch.float32)
+        if self.is_merged:
+            return loss
+        for key in self._gate_keys:
+            param = self.quanta_weights[key]
+            anchor = getattr(self, f"anchor_{key}")
+            diff = param.float() - anchor.float()
+            loss = loss + 0.5 * torch.sum(diff * diff)
+        return loss
+
+    def _project_input(self, x: torch.Tensor) -> torch.Tensor:
+        """Apply Soft Input Null-Space Projector P_{t-1} x in O(d_in * r)."""
+        if self.U_r is None or self.d_r is None:
+            return x
+        U_r = self.U_r if self.U_r.dtype == x.dtype else self.U_r.to(dtype=x.dtype)
+        d_r = self.d_r if self.d_r.dtype == x.dtype else self.d_r.to(dtype=x.dtype)
+        return x - (((x @ U_r) * d_r) @ U_r.transpose(0, 1))
+
+    def _apply_quanta_branch(self, x_proj: torch.Tensor) -> torch.Tensor:
+        """
+        Execute QuanTA tensor circuit on x_proj with Dual-Path Auto-Dispatch:
+        - Path A (M < materialize_threshold): bucket-cached opt_einsum contraction
+        - Path B (M >= materialize_threshold): differentiable matrix materialization + Tensor Core GEMM
+        """
+        orig_shape = x_proj.shape
+        x_2d = x_proj.reshape(-1, self.in_features)
+        num_tokens = x_2d.shape[0]
+        target_dtype = x_proj.dtype
+        tensors = self._ordered_gate_tensors(use_anchor=False, dtype=target_dtype)
+
+        if self.materialize_threshold > 0 and num_tokens >= self.materialize_threshold:
+            # Dual-Path Auto-Dispatch: materialize T_full (preserves autograd) + single GEMM
+            T_full = self.einsum_engine.materialize_matrix(tensors, use_opt_einsum=self.use_opt_einsum)
+            T_slice = T_full[: self.out_features, : self.in_features]
+            delta_y = F.linear(x_2d, T_slice)
+            return delta_y.reshape(*orig_shape[:-1], self.out_features)
+
+        if self.in_features < self.total_features:
+            x_in = F.pad(x_2d, (0, self.total_features - self.in_features), mode="constant", value=0.0)
+        else:
+            x_in = x_2d
+
+        x_reshaped = x_in.reshape(num_tokens, *self.per_dim_features)
+        y_reshaped = self.einsum_engine.contract_input(
+            x_reshaped, tensors, use_opt_einsum=self.use_opt_einsum
+        )
+        y_flat = y_reshaped.reshape(*orig_shape[:-1], self.total_features)
+        if self.out_features < self.total_features:
+            y_flat = y_flat[..., : self.out_features]
+        return y_flat
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        # Match weight/bias dtype cleanly under AMP autocast
+        w = self.weight if self.weight.dtype == x.dtype else self.weight.to(dtype=x.dtype)
+        b = None
+        if self.bias is not None:
+            b = self.bias if self.bias.dtype == x.dtype else self.bias.to(dtype=x.dtype)
+        out = F.linear(x, w, b)
+        if self.is_merged:
+            return out
+
+        x_proj = self._project_input(x)
+        x_proj = self.quanta_dropout(x_proj)
+        delta_y = self._apply_quanta_branch(x_proj)
+        return out + self.alpha * delta_y
+
+    def export_continual_state(self) -> Dict[str, torch.Tensor]:
+        """Export lossless FP32 master state for inter-task Kaggle checkpointing."""
+        return {
+            "w_master_cpu": self._w_master_cpu.clone(),
+        }
+
+    @torch.no_grad()
+    def load_continual_state(self, state: Dict[str, torch.Tensor]) -> None:
+        """Restore FP32 master weight and update GPU weight in merged mode."""
+        self._w_master_cpu = state["w_master_cpu"].to(device="cpu", dtype=torch.float32).clone()
+        self.weight.data.copy_(self._w_master_cpu.to(device=self.weight.device, dtype=self.weight.dtype))
+        self.U_r = None
+        self.d_r = None
+        self.is_merged = True
+
+    def extra_repr(self) -> str:
+        return (
+            f"in_features={self.in_features}, out_features={self.out_features}, "
+            f"bias={self.bias is not None}, per_dim_features={self.per_dim_features}, "
+            f"alpha={self.alpha}, r_null={self.r_null}, damping_lambda={self.damping_lambda}, "
+            f"shared_input_group={self.shared_input_group}, is_merged={self.is_merged}"
+        )

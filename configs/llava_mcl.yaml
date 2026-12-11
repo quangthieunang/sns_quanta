@@ -1,0 +1,119 @@
+# SNS-QuanTA Benchmark Configuration: LLaVA-1.5-7B on MLLM-DCL & UCIT
+# Synchronized with SNS_QuanTA_Proposal.md Table 6.4 & optimized for Kaggle T4x2 (2x16GB FP16)
+
+experiment_name: llava15_7b_mcl_sns_quanta
+seed: 42
+precision: auto                # auto -> FP16+GradScaler on T4x2; BF16 on A100/L4
+output_dir: ./outputs/llava_mcl
+
+model:
+  model_name: llava-hf/llava-1.5-7b-hf
+  device_map: auto             # Automatically shards 7B model across T4x2 GPUs
+  reserve_vram_gb_per_gpu: 2.0 # Keeps headroom on each 16GB T4 for activations & U_r buffers
+  gradient_checkpointing: true # Critical to prevent OOM on Kaggle T4x2
+  prefix_filter: language_model # Keeps Vision Tower (ViT-L/14) & Multimodal Projector 100% frozen
+  target_modules:
+    - q_proj
+    - v_proj
+  image_token_index: 32000
+  num_image_tokens: 576
+
+adapter:
+  method: sns_quanta           # sns_quanta | vanilla_quanta | lora
+  per_dim_features: [16, 8, 8, 4]  # d = 4096 -> 43,008 params/layer (2.75M across 64 layers; 0.041%)
+  # Alternative fast N=3 factorization for Ablation 7: [16, 16, 16]
+  alpha: 1.0
+  alpha_schedule: uniform
+  r_null: 512                  # Null-space spectral rank (ablation: 128, 256, 512, 1024)
+  damping_lambda: 1.5          # Spectral damping lambda (range 1.0 - 2.0)
+  anchor_mu: 5.0e-4            # Tensor-Anchor mu (range 1e-4 - 1e-3)
+  quanta_dropout: 0.0
+  projection_mode: soft        # soft | hard | none
+  trace_normalize: true
+  time_scaling: none
+  share_qkv_covariance: true   # Cuts CPU C_cum RAM from 4 GiB -> 2 GiB and GPU U_r from 268 MB -> 134 MB
+  fp32_master: true            # CPU FP32 master weights
+  materialize_threshold: 2048  # Dual-Path Auto-Dispatch: GEMM when M >= 2048 (LLaVA long sequences!)
+  use_opt_einsum: true
+  # LoRA baseline settings (method: lora)
+  lora_r: 4                    # r=4 (~2.10M params) ~ QuanTA budget; r=8 (4.19M); r=16 (8.39M)
+  lora_alpha: 8.0
+  lora_dropout: 0.0
+
+data:
+  benchmark: mllm_dcl          # mllm_dcl (5 tasks) | ucit (6 tasks)
+  subset_tasks: null
+  image_roots:
+    - /kaggle/input/mllm-dcl-images
+    - /kaggle/input/ucit-images
+    - ./data/mllm_images
+  max_length: 1024
+  max_train_samples: null
+  max_eval_samples: 500        # Cap per-task eval for fast Kaggle iteration; set null for full eval
+
+  mllm_dcl_tasks:
+    RemoteSensing:
+      train_file: /kaggle/input/mllm-dcl/RemoteSensing_train.json
+      eval_file: /kaggle/input/mllm-dcl/RemoteSensing_eval.json
+      metric: accuracy
+    Medical:
+      train_file: /kaggle/input/mllm-dcl/Medical_train.json
+      eval_file: /kaggle/input/mllm-dcl/Medical_eval.json
+      metric: f1
+    Driving:
+      train_file: /kaggle/input/mllm-dcl/Driving_train.json
+      eval_file: /kaggle/input/mllm-dcl/Driving_eval.json
+      metric: accuracy
+    Science:
+      train_file: /kaggle/input/mllm-dcl/Science_train.json
+      eval_file: /kaggle/input/mllm-dcl/Science_eval.json
+      metric: accuracy
+    Finance:
+      train_file: /kaggle/input/mllm-dcl/Finance_train.json
+      eval_file: /kaggle/input/mllm-dcl/Finance_eval.json
+      metric: accuracy
+
+  ucit_tasks:
+    ImageNet-R:
+      train_file: /kaggle/input/ucit/ImageNetR_train.json
+      eval_file: /kaggle/input/ucit/ImageNetR_eval.json
+      metric: accuracy
+    ArxivQA:
+      train_file: /kaggle/input/ucit/ArxivQA_train.json
+      eval_file: /kaggle/input/ucit/ArxivQA_eval.json
+      metric: accuracy
+    VizWiz-Caption:
+      train_file: /kaggle/input/ucit/VizWiz_train.json
+      eval_file: /kaggle/input/ucit/VizWiz_eval.json
+      metric: f1
+    IconQA:
+      train_file: /kaggle/input/ucit/IconQA_train.json
+      eval_file: /kaggle/input/ucit/IconQA_eval.json
+      metric: accuracy
+    CLEVR-Math:
+      train_file: /kaggle/input/ucit/CLEVRMath_train.json
+      eval_file: /kaggle/input/ucit/CLEVRMath_eval.json
+      metric: accuracy
+    Flickr30k:
+      train_file: /kaggle/input/ucit/Flickr30k_train.json
+      eval_file: /kaggle/input/ucit/Flickr30k_eval.json
+      metric: f1
+
+training:
+  epochs_per_task: 1           # MLLM-DCL: 1-3 epochs; UCIT: 1 epoch
+  micro_batch_size: 1          # 1-2 per step on T4x2 with grad_accum=32 -> global batch 32
+  grad_accum_steps: 32
+  eval_batch_size: 2
+  num_workers: 2
+  lr: 1.0e-4
+  weight_decay: 0.0            # MUST be 0.0 for QuanTA
+  warmup_ratio: 0.03
+  max_grad_norm: 1.0
+  cov_max_samples: 512         # 512 samples * ~700 valid tokens = ~358K vectors for 4096x4096 C^(t)
+  cov_eps: 1.0e-6
+  eigh_device: cpu             # CPU FP32 eigh avoids any VRAM spike on T4x2 (~1.5s/layer)
+  max_new_tokens: 32
+  eval_mode: generate          # generate | teacher_forcing
+  auto_resume: true
+  keep_per_task_checkpoints: false
+  max_steps_per_task: null

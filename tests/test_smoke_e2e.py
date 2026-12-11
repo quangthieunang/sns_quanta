@@ -1,0 +1,326 @@
+"""
+End-to-End Smoke Tests for SNS-QuanTA Benchmark Suite:
+1. CLIP MTIL 2-task sequential Continual Learning with Save & Auto-Resume verification
+2. LLaVA MCL 2-task sequential Continual Learning (with padding masks) + Save & Auto-Resume
+3. Phase 0 Go/No-Go Sanity Check comparing LoRA vs Vanilla QuanTA vs SNS-QuanTA
+4. OpenAI CLIP style DecomposedMultiheadAttention injection end-to-end
+"""
+
+from __future__ import annotations
+
+import argparse
+import sys
+from pathlib import Path
+
+import torch
+import torch.nn as nn
+
+ROOT_DIR = Path(__file__).resolve().parents[1]
+if str(ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(ROOT_DIR))
+
+from scripts.run_llava_mcl import SyntheticLLaVAModel, _synthetic_collate
+from scripts.run_phase0_sanity import SyntheticDualEncoder, _build_synthetic_text_fn, run_phase0
+from src.core.injector import get_sns_quanta_layers, inject_adapters
+from src.data.mllm_datasets import MLLMTaskSpec, SyntheticMLLMDataset
+from src.data.mtil_datasets import MTILTaskData, SyntheticMTILDataset
+from src.engine.trainer_clip import CLIPContinualTrainer
+from src.engine.trainer_llava import LLaVAContinualTrainer
+from src.utils.hardware import detect_hardware, seed_everything
+from src.utils.logging_utils import ExperimentLogger
+
+
+def _make_two_clip_tasks(seed: int = 42):
+    return [
+        MTILTaskData(
+            name=f"Task{i + 1}",
+            train_dataset=SyntheticMTILDataset(num_samples=48, num_classes=4, image_size=32, seed=seed, task_offset=i),
+            test_dataset=SyntheticMTILDataset(num_samples=24, num_classes=4, image_size=32, seed=seed + 100, task_offset=i),
+            class_names=[f"cls_{c}" for c in range(4)],
+            templates=["{}"],
+        )
+        for i in range(2)
+    ]
+
+
+def test_clip_e2e_two_tasks_save_and_auto_resume(tmp_path: Path):
+    """
+    Run Task 1 -> stop & checkpoint -> reconstruct model from scratch -> auto-resume Task 2.
+    Verify:
+    - Checkpoint saves FP32 master weights, C_cum, and partial TxT matrix
+    - Resumed run skips Task 1, uses restored C_cum for Task 2 projector, finishes cleanly
+    - Final exported JSON, CSV, and Markdown files exist and are non-empty
+    - Vision adapters stay merged (0% inference overhead) after completion
+    """
+    hw = detect_hardware("fp32")
+    tasks = _make_two_clip_tasks(seed=42)
+    text_fn = _build_synthetic_text_fn(hidden_dim=64, seed=42)
+    run_dir = tmp_path / "clip_resume_test"
+
+    base_cfg = {
+        "method": "sns_quanta",
+        "anchor_mu": 0.02,
+        "lr": 1e-3,
+        "weight_decay": 0.0,
+        "epochs_per_task": 1,
+        "batch_size": 16,
+        "eval_batch_size": 24,
+        "num_workers": 0,
+        "cov_max_samples": 32,
+        "seed": 42,
+        "eigh_device": "cpu",
+    }
+
+    # --- Session 1: Run ONLY Task 1 and save checkpoint ---
+    seed_everything(42)
+    model_s1 = SyntheticDualEncoder(hidden_dim=64, num_layers=2, image_size=32)
+    inject_adapters(
+        model_s1,
+        method="sns_quanta",
+        target_modules=["q_proj", "v_proj"],
+        prefix_filter="vision_model",
+        per_dim_features=[4, 4, 2, 2],
+        r_null=16,
+        damping_lambda=0.75,
+        share_qkv_covariance=True,
+    )
+    # Verify non-target parameters (patch_embed, head, k_proj, out_proj) are frozen
+    assert not model_s1.patch_embed.weight.requires_grad
+    assert not model_s1.vision_model.blocks[0].self_attn.k_proj.weight.requires_grad
+
+    logger_s1 = ExperimentLogger(str(run_dir), experiment_name="clip_s1")
+    trainer_s1 = CLIPContinualTrainer(
+        model=model_s1,
+        tasks=tasks,
+        hw=hw,
+        config=base_cfg,
+        logger=logger_s1,
+        text_encoder_fn=text_fn,
+    )
+    # Execute Task 0 only and save checkpoint (simulating Kaggle 12h timeout after Task 1)
+    projs, _ = trainer_s1._prepare_all_layers(0)
+    t_stats = trainer_s1._train_single_task(tasks[0])
+    erank0 = trainer_s1._merge_all_layers(projs)
+    trainer_s1._collect_task_covariance(tasks[0], 0)
+    row0 = [trainer_s1.evaluate_task(t) for t in tasks]
+    partial_matrix = [row0, [0.0, 0.0]]
+    partial_logs = [{"task_idx": 0, "task_name": "Task1", "train_loss": t_stats["train_loss"], "eval_self": row0[0], "effective_rank": erank0, "step_ms": t_stats["step_ms"], "peak_vram_mb": 0.0}]
+    ckpt_path = trainer_s1.ckpt_manager.save(
+        model=model_s1,
+        registry=trainer_s1.registry,
+        last_completed_task_idx=0,
+        task_names=["Task1", "Task2"],
+        acc_matrix=partial_matrix,
+        task_logs=partial_logs,
+    )
+    assert ckpt_path.is_file()
+
+    # Save snapshot of Task 1 merged master weight & C_cum for exact comparison after resume
+    saved_w_master = {
+        k: v._w_master_cpu.clone() for k, v in get_sns_quanta_layers(model_s1).items()
+    }
+    saved_c_cum = {
+        g: trainer_s1.registry.get_c_cum(g).clone() for g in trainer_s1.registry.groups
+    }
+    assert trainer_s1.registry.num_tasks_accumulated == 1
+
+    # --- Session 2: Brand-new model & trainer, Auto-Resume from Task 2 ---
+    seed_everything(999)  # Different initial random weights before resume -> must be overwritten by ckpt
+    model_s2 = SyntheticDualEncoder(hidden_dim=64, num_layers=2, image_size=32)
+    inject_adapters(
+        model_s2,
+        method="sns_quanta",
+        target_modules=["q_proj", "v_proj"],
+        prefix_filter="vision_model",
+        per_dim_features=[4, 4, 2, 2],
+        r_null=16,
+        damping_lambda=0.75,
+        share_qkv_covariance=True,
+    )
+    logger_s2 = ExperimentLogger(str(run_dir), experiment_name="clip_s2")
+    trainer_s2 = CLIPContinualTrainer(
+        model=model_s2,
+        tasks=tasks,
+        hw=hw,
+        config=base_cfg,
+        logger=logger_s2,
+        text_encoder_fn=text_fn,
+    )
+
+    # Check exact restoration before Task 2 runs
+    resumed_meta = trainer_s2.ckpt_manager.load_if_exists(model_s2, trainer_s2.registry)
+    assert resumed_meta is not None
+    assert resumed_meta["last_completed_task_idx"] == 0
+    for k, layer in get_sns_quanta_layers(model_s2).items():
+        assert torch.allclose(layer._w_master_cpu, saved_w_master[k], atol=1e-6)
+    for g in trainer_s2.registry.groups:
+        assert torch.allclose(trainer_s2.registry.get_c_cum(g), saved_c_cum[g], atol=1e-6)
+
+    # Now run full auto_resume flow to complete Task 2
+    out = trainer_s2.run(auto_resume=True)
+    assert len(out["task_logs"]) == 2
+    assert out["acc_matrix"][0] == row0
+    assert trainer_s2.registry.num_tasks_accumulated == 2
+
+    # Verify all layers end in merged mode (0% inference overhead)
+    for layer in get_sns_quanta_layers(model_s2).values():
+        assert layer.is_merged is True
+        assert layer.U_r is None
+
+    # Verify all report artifacts were generated
+    for fkey in ("json", "matrix_csv", "tasks_csv", "markdown"):
+        fpath = Path(out["exported_files"][fkey])
+        assert fpath.is_file() and fpath.stat().st_size > 0
+
+
+def test_llava_e2e_two_tasks_mask_and_resume(tmp_path: Path):
+    """
+    Run 2-task multimodal CausalLM continual learning with real padding masks,
+    frozen vision_tower + multi_modal_projector, and checkpoint Save + Auto-Resume.
+    """
+    hw = detect_hardware("fp32")
+    tasks = [
+        MLLMTaskSpec(
+            name=f"MLLM_Task{i + 1}",
+            train_dataset=SyntheticMLLMDataset(num_samples=24, vocab_size=64, seq_len=12, visual_tokens=4, seed=42, task_id=i),
+            eval_dataset=SyntheticMLLMDataset(num_samples=12, vocab_size=64, seq_len=12, visual_tokens=4, seed=99, task_id=i),
+            metric_type="accuracy",
+        )
+        for i in range(2)
+    ]
+
+    run_dir = tmp_path / "llava_resume_test"
+    cfg = {
+        "method": "sns_quanta",
+        "anchor_mu": 5e-4,
+        "lr": 1e-3,
+        "weight_decay": 0.0,
+        "epochs_per_task": 1,
+        "micro_batch_size": 4,
+        "grad_accum_steps": 2,
+        "eval_batch_size": 4,
+        "num_workers": 0,
+        "cov_max_samples": 16,
+        "eval_mode": "teacher_forcing",
+        "eigh_device": "cpu",
+        "seed": 42,
+    }
+
+    seed_everything(42)
+    model = SyntheticLLaVAModel(vocab_size=64, hidden_dim=64, visual_tokens=4, num_layers=2)
+    inject_adapters(
+        model,
+        method="sns_quanta",
+        target_modules=["q_proj", "v_proj"],
+        prefix_filter="language_model",
+        per_dim_features=[4, 4, 2, 2],
+        r_null=16,
+        damping_lambda=1.5,
+        share_qkv_covariance=True,
+    )
+    # Vision tower and projector must remain frozen
+    assert not model.vision_tower.weight.requires_grad
+    assert not model.multi_modal_projector.weight.requires_grad
+    assert len(get_sns_quanta_layers(model)) == 4
+
+    logger = ExperimentLogger(str(run_dir), experiment_name="llava_e2e")
+    trainer = LLaVAContinualTrainer(
+        model=model,
+        tasks=tasks,
+        hw=hw,
+        config=cfg,
+        logger=logger,
+        train_collator=_synthetic_collate,
+        eval_collator=_synthetic_collate,
+    )
+    out = trainer.run(auto_resume=True)
+
+    assert len(out["task_logs"]) == 2
+    assert trainer.registry.num_tasks_accumulated == 2
+    # Shared Q/V grouping: 2 layers -> only 2 covariance groups instead of 4!
+    assert len(trainer.registry.groups) == 2
+    assert "Average" in out["cl_metrics"] and "BWT" in out["cl_metrics"]
+
+    # Re-running with auto_resume=True should immediately detect all 2 tasks completed and skip training
+    model2 = SyntheticLLaVAModel(vocab_size=64, hidden_dim=64, visual_tokens=4, num_layers=2)
+    inject_adapters(
+        model2,
+        method="sns_quanta",
+        target_modules=["q_proj", "v_proj"],
+        prefix_filter="language_model",
+        per_dim_features=[4, 4, 2, 2],
+        r_null=16,
+        damping_lambda=1.5,
+        share_qkv_covariance=True,
+    )
+    trainer2 = LLaVAContinualTrainer(
+        model=model2,
+        tasks=tasks,
+        hw=hw,
+        config=cfg,
+        logger=ExperimentLogger(str(run_dir), experiment_name="llava_e2e_resume"),
+        train_collator=_synthetic_collate,
+        eval_collator=_synthetic_collate,
+    )
+    out_resumed = trainer2.run(auto_resume=True)
+    assert out_resumed["acc_matrix"] == out["acc_matrix"]
+
+
+def test_phase0_sanity_script_e2e(tmp_path: Path):
+    """Smoke test scripts/run_phase0_sanity.py comparing LoRA vs Vanilla QuanTA vs SNS-QuanTA."""
+    args = argparse.Namespace(
+        config=str(ROOT_DIR / "configs/clip_mtil.yaml"),
+        tasks=["SynthA"],
+        epochs=1,
+        lr=1e-3,
+        max_steps=3,
+        max_train_samples=None,
+        max_test_samples=None,
+        precision="fp32",
+        output_dir=str(tmp_path / "phase0"),
+        seed=42,
+        synthetic=True,
+    )
+    res = run_phase0(args)
+    assert len(res["results"]) == 4  # LoRA r=4, LoRA r=16, Vanilla QuanTA, SNS-QuanTA
+    assert Path(res["report_path"]).is_file()
+    assert (tmp_path / "phase0" / "phase0_comparison.csv").is_file()
+    assert (tmp_path / "phase0" / "phase0_comparison.json").is_file()
+
+
+def test_openai_clip_mha_injection_e2e():
+    """Verify OpenAI CLIP style nn.MultiheadAttention is auto-decomposed and adapted cleanly."""
+    class MiniOpenAICLIP(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.visual = nn.Module()
+            self.visual.attn = nn.MultiheadAttention(embed_dim=64, num_heads=4, batch_first=True)
+            self.text_attn = nn.MultiheadAttention(embed_dim=64, num_heads=4, batch_first=True)
+
+        def forward(self, x):
+            y, _ = self.visual.attn(x, x, x, need_weights=False)
+            return y
+
+    torch.manual_seed(0)
+    m = MiniOpenAICLIP()
+    m.eval()
+    x = torch.randn(4, 8, 64)
+    y_before = m(x).detach()
+
+    injected = inject_adapters(
+        m,
+        method="sns_quanta",
+        target_modules=["q_proj", "v_proj"],
+        prefix_filter="visual",
+        per_dim_features=[4, 4, 2, 2],
+        r_null=16,
+    )
+    assert len(injected) == 2
+    # Text attention untouched and frozen
+    assert isinstance(m.text_attn, nn.MultiheadAttention)
+    assert not m.text_attn.in_proj_weight.requires_grad
+
+    for layer in injected.values():
+        layer.prepare_for_task(None, None)
+    y_after_init = m(x).detach()
+    assert (y_after_init - y_before).abs().max().item() < 1e-5

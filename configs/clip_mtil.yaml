@@ -1,0 +1,66 @@
+# SNS-QuanTA Benchmark Configuration: CLIP ViT-B/16 on MTIL (11 Tasks)
+# Synchronized with SNS_QuanTA_Proposal.md Table 6.4
+
+experiment_name: clip_vitb16_mtil_sns_quanta
+seed: 42
+precision: auto                # auto -> FP16+GradScaler on T4/P100; BF16 on L4/A100
+output_dir: ./outputs/clip_mtil
+
+model:
+  backend: huggingface         # huggingface | open_clip
+  model_name: openai/clip-vit-base-patch16
+  open_clip_model: ViT-B-16
+  open_clip_pretrained: openai
+  prefix_filter: vision_model  # vision_model (HF CLIP) or visual (open_clip); keeps Text Encoder 100% frozen
+  target_modules:
+    - q_proj
+    - v_proj
+
+adapter:
+  method: sns_quanta           # sns_quanta | vanilla_quanta | lora
+  per_dim_features: [8, 6, 4, 4]  # d = 768 -> 5,760 params/layer (0.138M total across 24 layers)
+  alpha: 1.0
+  alpha_schedule: uniform      # uniform | shallow_to_deep
+  r_null: 192                  # Null-space spectral rank (ablation: 64, 128, 192, 256, 384)
+  damping_lambda: 0.75         # Spectral damping lambda (ablation: 0.01..5.0)
+  anchor_mu: 0.02              # Tensor-Anchor regularization mu (protects Zero-Shot Transfer from Task 1)
+  quanta_dropout: 0.0
+  projection_mode: soft        # soft | hard | none
+  trace_normalize: true        # Scale-invariant trace normalization
+  time_scaling: none           # none | linear | sqrt (Risk 3 mitigation for long chains)
+  pretrained_prior_beta: 0.0   # Optional Task-1 W0^T W0 prior (Risk 2 mitigation)
+  share_qkv_covariance: true   # Shares C_cum & U_r across q_proj/v_proj (halves RAM & VRAM)
+  fp32_master: true            # Exact CPU FP32 master weights (zero BF16/FP16 drift)
+  materialize_threshold: 2048  # Dual-path auto-dispatch threshold
+  use_opt_einsum: true
+  # LoRA baseline settings (used when method: lora)
+  lora_r: 4                    # r=4 (~0.147M params) matches QuanTA budget; r=16 (~0.59M) for KeepLoRA parity
+  lora_alpha: 8.0
+  lora_dropout: 0.0
+
+data:
+  order: order1                # order1 (Alphabetical) | order2 (Random)
+  subset_tasks: null           # Optional list e.g. ["Aircraft", "DTD"] for fast runs
+  data_root: ./data/mtil
+  image_size: 224
+  download: true
+  max_train_samples: null      # Set e.g. 500 for rapid debugging
+  max_test_samples: null
+  # Optional explicit /kaggle/input overrides (auto-discovery also runs automatically)
+  kaggle_input_map: {}
+
+training:
+  epochs_per_task: 5           # Standard MTIL uses 5-10 epochs; 5 fits comfortably in one Kaggle session
+  batch_size: 64
+  eval_batch_size: 128
+  num_workers: 2
+  lr: 5.0e-4                   # Range 5e-4 - 1e-3
+  weight_decay: 0.0            # MUST be 0.0 for QuanTA (Tensor-Anchor pulls T -> S, not T -> 0)
+  warmup_ratio: 0.05
+  max_grad_norm: 1.0
+  cov_max_samples: 2048        # Stratified subset D_tilde_t (<= 2,048 imgs -> ~400K patch tokens)
+  cov_eps: 1.0e-6
+  eigh_device: auto            # auto | cpu | cuda:0
+  auto_resume: true            # Anti-12h Kaggle timeout auto-resume
+  keep_per_task_checkpoints: false
+  max_steps_per_task: null
