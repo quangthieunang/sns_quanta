@@ -51,7 +51,9 @@ def build_llava_expanded_attention_mask(
         mask_b = attention_mask[b].to(dtype=torch.bool)
         img_positions = (ids_b == image_token_index) & mask_b
         num_imgs = int(img_positions.sum().item())
-        if num_imgs == 0:
+        if num_imgs == 0 or (num_image_tokens > 1 and num_imgs >= num_image_tokens):
+            # Either no image, or HF transformers >= 4.46 LlavaProcessor already expanded
+            # `<image>` into `num_image_tokens` placeholder tokens inside `input_ids`.
             row = mask_b
         else:
             pieces: List[torch.Tensor] = []

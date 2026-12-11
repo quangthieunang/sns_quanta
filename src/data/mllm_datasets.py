@@ -231,11 +231,16 @@ class LLaVACollator:
         labels = input_ids.clone()
         pad_id = self.tokenizer.pad_token_id
 
-        # Mask prompt tokens & pad tokens with -100
+        # Mask prompt tokens, image placeholder tokens & pad tokens with -100
         for i, p_text in enumerate(prompts_only):
             p_ids = self.tokenizer(p_text, add_special_tokens=True).input_ids
-            prompt_len = min(len(p_ids), labels.shape[1])
+            # Account for HF transformers >= 4.46 where LlavaProcessor expands `<image>` -> 576 tokens in `input_ids`
+            n_img_in = int((input_ids[i] == self.image_token_index).sum().item())
+            n_img_prompt = sum(1 for tok in p_ids if tok == self.image_token_index)
+            extra_img_tokens = max(0, n_img_in - n_img_prompt)
+            prompt_len = min(len(p_ids) + extra_img_tokens, labels.shape[1])
             labels[i, :prompt_len] = -100
+            labels[i, input_ids[i] == self.image_token_index] = -100
             if pad_id is not None:
                 labels[i, input_ids[i] == pad_id] = -100
             labels[i, attention_mask[i] == 0] = -100

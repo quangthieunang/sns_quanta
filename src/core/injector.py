@@ -294,7 +294,10 @@ def _matches_target(
 ) -> bool:
     if prefix_filter:
         prefixes = [prefix_filter] if isinstance(prefix_filter, str) else list(prefix_filter)
-        if not any(name == p or name.startswith(p + ".") for p in prefixes):
+        if not any(
+            name == p or name.startswith(p + ".") or ("." + p + ".") in name or name.endswith("." + p)
+            for p in prefixes
+        ):
             return False
 
     if isinstance(target_modules, str):
@@ -378,9 +381,12 @@ def inject_adapters(
                 matched_names.append(name)
 
     if not matched_names:
+        sample_linears = [
+            n for n, m in model.named_modules() if isinstance(m, nn.Linear)
+        ][:10]
         raise ValueError(
             f"No nn.Linear modules matched target_modules={target_modules!r} "
-            f"with prefix_filter={prefix_filter!r}."
+            f"with prefix_filter={prefix_filter!r}. Sample nn.Linear names: {sample_linears}"
         )
 
     injected: Dict[str, Union[SNSQuanTALinear, LoRALinear]] = {}
@@ -427,6 +433,13 @@ def inject_adapters(
                 lora_dropout=lora_dropout,
                 fp32_master=fp32_master,
             )
+
+        if hasattr(old_linear, "_hf_hook"):
+            try:
+                from accelerate.hooks import add_hook_to_module
+                add_hook_to_module(new_layer, old_linear._hf_hook)
+            except Exception:
+                pass
 
         setattr(parent, child_name, new_layer)
         injected[name] = new_layer
