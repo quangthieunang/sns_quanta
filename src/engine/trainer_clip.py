@@ -314,20 +314,29 @@ class CLIPContinualTrainer:
                     anchor_loss = compute_total_tensor_anchor_loss(self.model, self.mu)
                     total_loss = task_loss + anchor_loss
 
+                if not torch.isfinite(total_loss):
+                    optimizer.zero_grad(set_to_none=True)
+                    speed.end_step(batch_size=images.shape[0])
+                    continue
+
+                step_taken = True
                 if scaler is not None:
                     scaler.scale(total_loss).backward()
                     if self.max_grad_norm > 0:
                         scaler.unscale_(optimizer)
                         torch.nn.utils.clip_grad_norm_(trainable_params, self.max_grad_norm)
+                    scale_before = scaler.get_scale()
                     scaler.step(optimizer)
                     scaler.update()
+                    step_taken = scaler.get_scale() >= scale_before
                 else:
                     total_loss.backward()
                     if self.max_grad_norm > 0:
                         torch.nn.utils.clip_grad_norm_(trainable_params, self.max_grad_norm)
                     optimizer.step()
 
-                scheduler.step()
+                if step_taken:
+                    scheduler.step()
                 speed.end_step(batch_size=images.shape[0])
 
                 running_loss += float(task_loss.item())

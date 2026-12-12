@@ -78,7 +78,8 @@ def _load_clip_model_and_processor(cfg: Dict[str, Any], hw):
     model_name = cfg["model"]["model_name"]
     processor = CLIPProcessor.from_pretrained(model_name)
     model = CLIPModel.from_pretrained(model_name)
-    model.to(device=hw.torch_device, dtype=hw.amp_dtype if hw.device.startswith("cuda") else torch.float32)
+    # Keep CLIP ViT-B/16 weights in FP32 for overflow-free AMP autocast(fp16/bf16)
+    model.to(device=hw.torch_device, dtype=torch.float32)
     return model, processor
 
 

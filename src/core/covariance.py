@@ -183,7 +183,11 @@ class SharedCovarianceRegistry:
         d_in = self._group_dims[group]
         c_task = unnormalized_outer_sum.to(device="cpu", dtype=torch.float32) / float(num_tokens)
         c_task = 0.5 * (c_task + c_task.T)
+        if not torch.isfinite(c_task).all():
+            raise RuntimeError(f"Non-finite covariance matrix accumulated for group {group!r}.")
         raw_trace = float(torch.trace(c_task).item())
+        if not math.isfinite(raw_trace) or raw_trace < 0.0:
+            raise RuntimeError(f"Invalid covariance trace ({raw_trace}) for group {group!r}.")
 
         if self.trace_normalize:
             scale = float(d_in) / (raw_trace + self.eps)
@@ -229,8 +233,10 @@ class SharedCovarianceRegistry:
 
         c_mat = self._c_cum[group]
         d_in = c_mat.shape[0]
+        if not torch.isfinite(c_mat).all():
+            raise RuntimeError(f"Non-finite cumulative covariance C_cum detected for group {group!r}.")
         trace_val = float(torch.trace(c_mat).item())
-        if trace_val <= 1e-12:
+        if (not math.isfinite(trace_val)) or trace_val <= 1e-12:
             # No covariance accumulated yet (e.g., Task 1 without prior)
             return None, None, {"active": False, "trace": trace_val}
 
@@ -243,8 +249,10 @@ class SharedCovarianceRegistry:
             evals, evecs = torch.linalg.eigh(c_sym.to(device=target_dev, dtype=torch.float32))
             evals = evals.to(device="cpu")
             evecs = evecs.to(device="cpu")
+            if not (torch.isfinite(evals).all() and torch.isfinite(evecs).all()):
+                raise RuntimeError("Non-finite eigh output on target device; retrying on CPU.")
         except RuntimeError:
-            # Safe fallback to CPU if GPU is near capacity
+            # Safe fallback to CPU if GPU is near capacity or cuSOLVER returns non-finite
             evals, evecs = torch.linalg.eigh(c_sym)
 
         evals_clamped = evals.clamp_min(0.0)
@@ -411,11 +419,19 @@ class CovarianceCollector:
 
             # Compute outer product in chunks to prevent GPU peak spikes on very long sequences
             chunk = self.max_tokens_per_batch_chunk
+            valid_added = 0
             for start in range(0, n_valid, chunk):
                 x_chunk = x_valid[start : start + chunk].float()
+                finite_rows = torch.isfinite(x_chunk).all(dim=-1)
+                if not finite_rows.all():
+                    x_chunk = x_chunk[finite_rows]
+                if x_chunk.shape[0] == 0:
+                    continue
                 gram_cpu = (x_chunk.transpose(0, 1) @ x_chunk).to(device="cpu", dtype=torch.float32)
-                self._task_accum[group].add_(gram_cpu)
-            self._token_counts[group] += n_valid
+                if torch.isfinite(gram_cpu).all():
+                    self._task_accum[group].add_(gram_cpu)
+                    valid_added += int(x_chunk.shape[0])
+            self._token_counts[group] += valid_added
 
         return hook_fn
 

@@ -278,8 +278,11 @@ class SNSQuanTALinear(nn.Linear):
         if U_r_cpu is not None and d_r_cpu is not None:
             U_r_f32 = U_r_cpu.to(device="cpu", dtype=torch.float32)
             d_r_f32 = d_r_cpu.to(device="cpu", dtype=torch.float32)
-            self.U_r = U_r_f32.to(device=device, dtype=w_dtype)
-            self.d_r = d_r_f32.to(device=device, dtype=w_dtype)
+            if not (torch.isfinite(U_r_f32).all() and torch.isfinite(d_r_f32).all()):
+                raise RuntimeError("Non-finite spectral projector (U_r / d_r) passed to prepare_for_task().")
+            proj_dtype = torch.float32 if w_dtype == torch.float16 else w_dtype
+            self.U_r = U_r_f32.to(device=device, dtype=proj_dtype)
+            self.d_r = d_r_f32.to(device=device, dtype=proj_dtype)
         else:
             U_r_f32, d_r_f32 = None, None
             self.U_r = None
@@ -342,6 +345,11 @@ class SNSQuanTALinear(nn.Linear):
             return torch.zeros(self.out_features, self.in_features, dtype=torch.float32)
 
         delta_W = self.get_effective_delta_w(U_r_cpu=U_r_cpu, d_r_cpu=d_r_cpu)
+        if not torch.isfinite(delta_W).all():
+            bad = int((~torch.isfinite(delta_W)).sum().item())
+            raise RuntimeError(
+                f"Non-finite delta_W detected during merge_after_task() ({bad}/{delta_W.numel()} non-finite entries)."
+            )
         device = self.weight.device
         w_dtype = self.weight.dtype
 
@@ -383,45 +391,49 @@ class SNSQuanTALinear(nn.Linear):
         return loss
 
     def _project_input(self, x: torch.Tensor) -> torch.Tensor:
-        """Apply Soft Input Null-Space Projector P_{t-1} x in O(d_in * r)."""
+        """Apply Soft Input Null-Space Projector P_{t-1} x in O(d_in * r) in FP32 for FP16 safety."""
         if self.U_r is None or self.d_r is None:
             return x
-        U_r = self.U_r if self.U_r.dtype == x.dtype else self.U_r.to(dtype=x.dtype)
-        d_r = self.d_r if self.d_r.dtype == x.dtype else self.d_r.to(dtype=x.dtype)
-        return x - (((x @ U_r) * d_r) @ U_r.transpose(0, 1))
+        x_f32 = x.float()
+        U_r = self.U_r if self.U_r.dtype == torch.float32 else self.U_r.float()
+        d_r = self.d_r if self.d_r.dtype == torch.float32 else self.d_r.float()
+        proj = x_f32 - (((x_f32 @ U_r) * d_r) @ U_r.transpose(0, 1))
+        return proj.to(dtype=x.dtype)
 
     def _apply_quanta_branch(self, x_proj: torch.Tensor) -> torch.Tensor:
         """
         Execute QuanTA tensor circuit on x_proj with Dual-Path Auto-Dispatch:
-        - Path A (M < materialize_threshold): bucket-cached opt_einsum contraction
-        - Path B (M >= materialize_threshold): differentiable matrix materialization + Tensor Core GEMM
+        - Path A (M < materialize_threshold): bucket-cached opt_einsum contraction in FP32
+        - Path B (M >= materialize_threshold): FP32 6-gate materialization + Tensor Core GEMM
         """
         orig_shape = x_proj.shape
         x_2d = x_proj.reshape(-1, self.in_features)
         num_tokens = x_2d.shape[0]
         target_dtype = x_proj.dtype
-        tensors = self._ordered_gate_tensors(use_anchor=False, dtype=target_dtype)
+        tensors_f32 = self._ordered_gate_tensors(use_anchor=False, dtype=torch.float32)
 
         if self.materialize_threshold > 0 and num_tokens >= self.materialize_threshold:
-            # Dual-Path Auto-Dispatch: materialize T_full (preserves autograd) + single GEMM
-            T_full = self.einsum_engine.materialize_matrix(tensors, use_opt_einsum=self.use_opt_einsum)
-            T_slice = T_full[: self.out_features, : self.in_features]
+            # Dual-Path Auto-Dispatch: materialize 6-gate T_full in FP32 (prevents FP16 overflow),
+            # then dispatch single Tensor Core GEMM in activation dtype.
+            T_full = self.einsum_engine.materialize_matrix(tensors_f32, use_opt_einsum=self.use_opt_einsum)
+            T_slice = T_full[: self.out_features, : self.in_features].to(dtype=target_dtype)
             delta_y = F.linear(x_2d, T_slice)
             return delta_y.reshape(*orig_shape[:-1], self.out_features)
 
+        x_f32 = x_2d.float()
         if self.in_features < self.total_features:
-            x_in = F.pad(x_2d, (0, self.total_features - self.in_features), mode="constant", value=0.0)
+            x_in = F.pad(x_f32, (0, self.total_features - self.in_features), mode="constant", value=0.0)
         else:
-            x_in = x_2d
+            x_in = x_f32
 
         x_reshaped = x_in.reshape(num_tokens, *self.per_dim_features)
         y_reshaped = self.einsum_engine.contract_input(
-            x_reshaped, tensors, use_opt_einsum=self.use_opt_einsum
+            x_reshaped, tensors_f32, use_opt_einsum=self.use_opt_einsum
         )
         y_flat = y_reshaped.reshape(*orig_shape[:-1], self.total_features)
         if self.out_features < self.total_features:
             y_flat = y_flat[..., : self.out_features]
-        return y_flat
+        return y_flat.to(dtype=target_dtype)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         # Match weight/bias dtype cleanly under AMP autocast

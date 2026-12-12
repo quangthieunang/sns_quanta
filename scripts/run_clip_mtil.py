@@ -47,7 +47,9 @@ def load_clip_backbone(cfg: Dict[str, Any], hw):
         )
         processor = CLIPProcessor.from_pretrained(model_name, local_files_only=local_only)
         model = CLIPModel.from_pretrained(model_name, local_files_only=local_only)
-        model.to(device=hw.torch_device, dtype=hw.amp_dtype if hw.device.startswith("cuda") else torch.float32)
+        # Keep CLIP ViT-B/16 (149M, ~600MB) in FP32 so PyTorch AMP autocast(fp16/bf16) keeps
+        # LayerNorm, residual streams, and logit_scale overflow-free on T4/P100 FP16!
+        model.to(device=hw.torch_device, dtype=torch.float32)
         return model, processor, cfg["model"].get("prefix_filter", "vision_model")
 
     if backend == "open_clip":
@@ -57,7 +59,7 @@ def load_clip_backbone(cfg: Dict[str, Any], hw):
         pretrained = cfg["model"].get("open_clip_pretrained", "openai")
         model, _, _ = open_clip.create_model_and_transforms(model_name, pretrained=pretrained)
         tokenizer = open_clip.get_tokenizer(model_name)
-        model.to(device=hw.torch_device, dtype=hw.amp_dtype if hw.device.startswith("cuda") else torch.float32)
+        model.to(device=hw.torch_device, dtype=torch.float32)
         return model, tokenizer, "visual"
 
     raise ValueError(f"Unsupported CLIP backend={backend!r}")

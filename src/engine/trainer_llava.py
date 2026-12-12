@@ -354,18 +354,22 @@ class LLaVAContinualTrainer:
 
                 is_accum_boundary = (micro_count % self.grad_accum_steps == 0)
                 if is_accum_boundary:
+                    step_taken = True
                     if scaler is not None:
                         if self.max_grad_norm > 0:
                             scaler.unscale_(optimizer)
                             torch.nn.utils.clip_grad_norm_(trainable_params, self.max_grad_norm)
+                        scale_before = scaler.get_scale()
                         scaler.step(optimizer)
                         scaler.update()
+                        step_taken = scaler.get_scale() >= scale_before
                     else:
                         if self.max_grad_norm > 0:
                             torch.nn.utils.clip_grad_norm_(trainable_params, self.max_grad_norm)
                         optimizer.step()
                     optimizer.zero_grad(set_to_none=True)
-                    scheduler.step()
+                    if step_taken:
+                        scheduler.step()
                     opt_steps += 1
 
                     if opt_steps == 1 or (opt_steps % self.log_interval_steps == 0) or opt_steps == opt_steps_total:
@@ -389,18 +393,22 @@ class LLaVAContinualTrainer:
 
         # Flush remaining accumulated gradients if micro_count is not divisible by grad_accum_steps
         if micro_count % self.grad_accum_steps != 0:
+            step_taken = True
             if scaler is not None:
                 if self.max_grad_norm > 0:
                     scaler.unscale_(optimizer)
                     torch.nn.utils.clip_grad_norm_(trainable_params, self.max_grad_norm)
+                scale_before = scaler.get_scale()
                 scaler.step(optimizer)
                 scaler.update()
+                step_taken = scaler.get_scale() >= scale_before
             else:
                 if self.max_grad_norm > 0:
                     torch.nn.utils.clip_grad_norm_(trainable_params, self.max_grad_norm)
                 optimizer.step()
             optimizer.zero_grad(set_to_none=True)
-            scheduler.step()
+            if step_taken:
+                scheduler.step()
             opt_steps += 1
 
         if torch.cuda.is_available():
