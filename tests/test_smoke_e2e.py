@@ -378,3 +378,111 @@ def test_mllm_extract_qa_pair_and_preflight_validation(tmp_path: Path):
     # Missing image task fails fast before model loading / training
     with pytest.raises(FileNotFoundError, match="ArxivQA/images/missing.jpg"):
         validate_mllm_tasks([MLLMTaskSpec(name="ArxivQA", train_dataset=ds_ok, eval_dataset=ds_missing)])
+
+
+def test_keeplora_and_null_space_lora_math_and_e2e(tmp_path: Path):
+    """
+    Verify mathematical guarantees and 2-task continual learning E2E for:
+    1. KeepLoRA (`keeplora`): frozen projected A_t (A_t U_r == 0), Proposition 1 exact
+       orthogonality ||Delta_W U_r|| < 1e-5 after AdamW, pre-trained prior W_p active at Task 1.
+    2. Null-Space LoRA (`null_space_lora`): forward soft projector P_{t-1} with exact Tikhonov
+       spectral attenuation lambda / (sigma_i + lambda) after AdamW, both A_t & B_t trainable.
+    """
+    from src.core.injector import LoRALinear
+
+    torch.manual_seed(0)
+    d = 64
+    r_null = 16
+    # Build orthonormal basis U_r and descending eigenvalues sigma_r
+    q, _ = torch.linalg.qr(torch.randn(d, r_null))
+    U_r = q.contiguous()
+    sigma_r = torch.linspace(20.0, 1.0, r_null)
+    lam = 1.5
+    d_r_soft = sigma_r / (sigma_r + lam)
+    d_r_hard = torch.ones_like(sigma_r)
+
+    # --- 1. KeepLoRA Proposition 1 exact orthogonality ---
+    base1 = nn.Linear(d, d, bias=False)
+    kl = LoRALinear.from_linear(base1, r=4, lora_alpha=8.0, lora_mode="keeplora", r_null=r_null)
+    kl.prepare_for_task(U_r_cpu=U_r, d_r_cpu=d_r_hard)
+    assert kl.lora_A.requires_grad is False
+    assert kl.lora_B.requires_grad is True
+    opt = torch.optim.AdamW([p for p in kl.parameters() if p.requires_grad], lr=5e-2, weight_decay=0.01)
+    for _ in range(30):
+        opt.zero_grad()
+        loss = (kl(torch.randn(16, d)) ** 2).mean()
+        loss.backward()
+        opt.step()
+    delta_kl = kl.merge_after_task(U_r_cpu=U_r, d_r_cpu=d_r_hard)
+    assert (delta_kl @ U_r).abs().max().item() < 1e-5
+    assert torch.linalg.matrix_rank(delta_kl).item() <= 4
+
+    # --- 2. Null-Space LoRA exact soft Tikhonov spectral attenuation ---
+    base2 = nn.Linear(d, d, bias=False)
+    nsl = LoRALinear.from_linear(base2, r=4, lora_alpha=8.0, lora_mode="null_space", r_null=r_null, damping_lambda=lam)
+    nsl.prepare_for_task(U_r_cpu=U_r, d_r_cpu=d_r_soft)
+    assert nsl.lora_A.requires_grad is True
+    assert nsl.lora_B.requires_grad is True
+    opt2 = torch.optim.AdamW([p for p in nsl.parameters() if p.requires_grad], lr=5e-2, weight_decay=0.01)
+    for _ in range(30):
+        opt2.zero_grad()
+        loss = (nsl(torch.randn(16, d)) ** 2).mean()
+        loss.backward()
+        opt2.step()
+    raw_delta = nsl.scaling * (nsl.lora_B.detach().cpu() @ nsl.lora_A.detach().cpu())
+    delta_nsl = nsl.merge_after_task(U_r_cpu=U_r, d_r_cpu=d_r_soft)
+    expected_ratios = lam / (sigma_r + lam)
+    for i in range(r_null):
+        lhs = delta_nsl @ U_r[:, i]
+        rhs = expected_ratios[i] * (raw_delta @ U_r[:, i])
+        assert torch.allclose(lhs, rhs, atol=1e-5, rtol=1e-4)
+    assert torch.linalg.matrix_rank(delta_nsl).item() <= 4
+
+    # --- 3. 2-Task CLIP E2E for both `keeplora` and `null_space_lora` ---
+    hw = detect_hardware("fp32")
+    tasks = _make_two_clip_tasks(seed=42)
+    text_fn = _build_synthetic_text_fn(hidden_dim=64, seed=42)
+
+    for method_name in ("keeplora", "null_space_lora"):
+        seed_everything(42)
+        model = SyntheticDualEncoder(hidden_dim=64, num_layers=2, image_size=32)
+        inject_adapters(
+            model,
+            method=method_name,
+            target_modules=["q_proj", "v_proj"],
+            prefix_filter="vision_model",
+            r_null=16,
+            damping_lambda=0.75,
+            lora_r=4,
+            lora_alpha=8.0,
+            share_qkv_covariance=True,
+        )
+        run_dir = tmp_path / f"clip_{method_name}"
+        trainer = CLIPContinualTrainer(
+            model=model,
+            tasks=tasks,
+            hw=hw,
+            config={
+                "method": method_name,
+                "lr": 1e-3,
+                "weight_decay": 0.0,
+                "epochs_per_task": 1,
+                "batch_size": 16,
+                "eval_batch_size": 24,
+                "num_workers": 0,
+                "cov_max_samples": 32,
+                "seed": 42,
+                "eigh_device": "cpu",
+            },
+            logger=ExperimentLogger(str(run_dir), experiment_name=method_name),
+            text_encoder_fn=text_fn,
+        )
+        assert trainer.registry is not None
+        if method_name == "keeplora":
+            # KeepLoRA pre-trained principal subspace prior W_p active before Task 1
+            for g in trainer.registry.groups:
+                assert torch.trace(trainer.registry.get_c_cum(g)).item() > 0.0
+        out = trainer.run(auto_resume=False)
+        assert len(out["task_logs"]) == 2
+        assert trainer.registry.num_tasks_accumulated == 2
+        assert (run_dir / "checkpoints" / "cl_state_latest.pt").is_file()

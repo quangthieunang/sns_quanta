@@ -26,6 +26,7 @@ from ..core.injector import (
     compute_total_tensor_anchor_loss,
     count_parameters,
     get_adapter_layers,
+    get_covariance_layers,
     get_sns_quanta_layers,
 )
 from ..data.mllm_datasets import MLLMTaskSpec, sample_mllm_subset
@@ -82,8 +83,8 @@ class LLaVAContinualTrainer:
         self.eval_collator = eval_collator
         self.processor = processor
 
-        self.method = str(config.get("method", "sns_quanta")).lower()
-        self.mu = float(config.get("anchor_mu", 5e-4)) if self.method != "lora" else 0.0
+        self.method = str(config.get("method", "sns_quanta")).lower().replace("-", "_")
+        self.mu = float(config.get("anchor_mu", 5e-4)) if self.method in ("sns_quanta", "vanilla_quanta") else 0.0
         self.lr = float(config.get("lr", 1e-4))
         self.weight_decay = float(config.get("weight_decay", 0.0))
         self.epochs_per_task = int(config.get("epochs_per_task", 1))
@@ -106,16 +107,24 @@ class LLaVAContinualTrainer:
 
         self.input_device = _get_input_device(self.model, self.hw.torch_device)
         self.sns_layers = get_sns_quanta_layers(self.model)
+        self.cov_layers = get_covariance_layers(self.model)
         self.adapter_layers = get_adapter_layers(self.model)
 
-        if self.method == "sns_quanta" and self.sns_layers:
+        if self.method in ("sns_quanta", "null_space_lora", "keeplora") and self.cov_layers:
+            proj_mode = "hard" if self.method == "keeplora" else str(config.get("projection_mode", "soft"))
             self.registry: Optional[SharedCovarianceRegistry] = SharedCovarianceRegistry(
                 eps=float(config.get("cov_eps", 1e-6)),
                 trace_normalize=bool(config.get("trace_normalize", True)),
-                projection_mode=str(config.get("projection_mode", "soft")),
+                projection_mode=proj_mode,
                 time_scaling=str(config.get("time_scaling", "none")),
             )
-            self.registry.register_layers(self.sns_layers)
+            self.registry.register_layers(self.cov_layers)
+            default_prior = 0.5 if self.method == "keeplora" else 0.0
+            prior_beta = float(config.get("pretrained_prior_beta", default_prior))
+            if self.method == "keeplora" and prior_beta <= 0.0:
+                prior_beta = 0.5
+            if prior_beta > 0.0:
+                self.registry.init_pretrained_prior(self.cov_layers, beta=prior_beta)
         else:
             self.registry = None
 
@@ -143,14 +152,14 @@ class LLaVAContinualTrainer:
     def _prepare_all_layers(self, task_idx: int) -> Tuple[Dict[str, Any], Dict[str, Any]]:
         projectors_by_group: Dict[str, Any] = {}
         spectrum_diag: Dict[str, Any] = {}
-        if self.registry is not None and self.sns_layers:
+        if self.registry is not None and self.cov_layers:
             projectors_by_group, spectrum_diag = self.registry.compute_all_projectors(
-                self.sns_layers,
+                self.cov_layers,
                 task_idx=task_idx + 1,
                 eigh_device=self.eigh_device,
             )
         for name, layer in self.adapter_layers.items():
-            if self.registry is not None and name in self.sns_layers:
+            if self.registry is not None and name in self.cov_layers:
                 group = self.registry.get_group_for_layer(name, layer)
                 U_r, d_r = projectors_by_group.get(group, (None, None))
                 layer.prepare_for_task(U_r_cpu=U_r, d_r_cpu=d_r)
@@ -161,7 +170,7 @@ class LLaVAContinualTrainer:
     def _merge_all_layers(self, projectors_by_group: Dict[str, Any]) -> float:
         eranks: List[float] = []
         for name, layer in self.adapter_layers.items():
-            if self.registry is not None and name in self.sns_layers:
+            if self.registry is not None and name in self.cov_layers:
                 group = self.registry.get_group_for_layer(name, layer)
                 U_r, d_r = projectors_by_group.get(group, (None, None))
                 delta_w = layer.merge_after_task(U_r_cpu=U_r, d_r_cpu=d_r)
@@ -173,7 +182,7 @@ class LLaVAContinualTrainer:
     @torch.no_grad()
     def _collect_task_covariance(self, task: MLLMTaskSpec, task_idx: int) -> Dict[str, Any]:
         """Step D: Collect valid visual+text token covariance (strictly masking out PAD tokens)."""
-        if self.registry is None or not self.sns_layers:
+        if self.registry is None or not self.cov_layers:
             return {}
 
         self.model.eval()
@@ -190,7 +199,7 @@ class LLaVAContinualTrainer:
             pin_memory=self.hw.device.startswith("cuda"),
             collate_fn=self.train_collator,
         )
-        with CovarianceCollector(self.registry, self.sns_layers) as collector:
+        with CovarianceCollector(self.registry, self.cov_layers) as collector:
             for raw_batch in loader:
                 batch = self._move_batch_to_device(raw_batch)
                 valid_mask = batch.get("expanded_attention_mask", batch.get("attention_mask"))

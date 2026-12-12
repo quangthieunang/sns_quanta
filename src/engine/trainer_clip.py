@@ -30,6 +30,7 @@ from ..core.injector import (
     compute_total_tensor_anchor_loss,
     count_parameters,
     get_adapter_layers,
+    get_covariance_layers,
     get_sns_quanta_layers,
 )
 from ..data.mtil_datasets import MTILTaskData, build_representative_subset
@@ -85,8 +86,8 @@ class CLIPContinualTrainer:
         self.processor = processor
         self._custom_text_encoder_fn = text_encoder_fn
 
-        self.method = str(config.get("method", "sns_quanta")).lower()
-        self.mu = float(config.get("anchor_mu", 0.02)) if self.method != "lora" else 0.0
+        self.method = str(config.get("method", "sns_quanta")).lower().replace("-", "_")
+        self.mu = float(config.get("anchor_mu", 0.02)) if self.method in ("sns_quanta", "vanilla_quanta") else 0.0
         self.lr = float(config.get("lr", 5e-4))
         self.weight_decay = float(config.get("weight_decay", 0.0))
         self.epochs_per_task = int(config.get("epochs_per_task", 5))
@@ -100,21 +101,26 @@ class CLIPContinualTrainer:
         self.eigh_device = str(config.get("eigh_device", hw.recommended_eigh_device))
         self.max_steps_per_task = config.get("max_steps_per_task", None)
 
-        # Build shared covariance registry for SNS-QuanTA
+        # Build shared covariance registry for SNS-QuanTA, Null-Space LoRA, and KeepLoRA
         self.sns_layers = get_sns_quanta_layers(self.model)
+        self.cov_layers = get_covariance_layers(self.model)
         self.adapter_layers = get_adapter_layers(self.model)
 
-        if self.method == "sns_quanta" and self.sns_layers:
+        if self.method in ("sns_quanta", "null_space_lora", "keeplora") and self.cov_layers:
+            proj_mode = "hard" if self.method == "keeplora" else str(config.get("projection_mode", "soft"))
             self.registry: Optional[SharedCovarianceRegistry] = SharedCovarianceRegistry(
                 eps=float(config.get("cov_eps", 1e-6)),
                 trace_normalize=bool(config.get("trace_normalize", True)),
-                projection_mode=str(config.get("projection_mode", "soft")),
+                projection_mode=proj_mode,
                 time_scaling=str(config.get("time_scaling", "none")),
             )
-            self.registry.register_layers(self.sns_layers)
-            prior_beta = float(config.get("pretrained_prior_beta", 0.0))
+            self.registry.register_layers(self.cov_layers)
+            default_prior = 0.5 if self.method == "keeplora" else 0.0
+            prior_beta = float(config.get("pretrained_prior_beta", default_prior))
+            if self.method == "keeplora" and prior_beta <= 0.0:
+                prior_beta = 0.5
             if prior_beta > 0.0:
-                self.registry.init_pretrained_prior(self.sns_layers, beta=prior_beta)
+                self.registry.init_pretrained_prior(self.cov_layers, beta=prior_beta)
         else:
             self.registry = None
 
@@ -195,7 +201,7 @@ class CLIPContinualTrainer:
     @torch.no_grad()
     def _collect_task_covariance(self, task: MTILTaskData, task_idx: int) -> Dict[str, Any]:
         """Step D: Collect trace-normalized input covariance C^(t) on stratified subset D_tilde_t."""
-        if self.registry is None or not self.sns_layers:
+        if self.registry is None or not self.cov_layers:
             return {}
 
         self.model.eval()
@@ -211,7 +217,7 @@ class CLIPContinualTrainer:
             num_workers=self.num_workers,
             pin_memory=self.hw.device.startswith("cuda"),
         )
-        with CovarianceCollector(self.registry, self.sns_layers) as collector:
+        with CovarianceCollector(self.registry, self.cov_layers) as collector:
             for images, _ in loader:
                 images = images.to(self.hw.torch_device, non_blocking=True)
                 with get_amp_context(self.hw):
@@ -220,19 +226,19 @@ class CLIPContinualTrainer:
         return cov_stats
 
     def _prepare_all_layers(self, task_idx: int) -> Tuple[Dict[str, Any], Dict[str, Any]]:
-        """Step A: Compute spectral projectors (t >= 2) and pre-merge all adapter layers."""
+        """Step A: Compute spectral projectors (t >= 2, or t >= 1 with prior) and prepare adapter layers."""
         projectors_by_group: Dict[str, Any] = {}
         spectrum_diag: Dict[str, Any] = {}
 
-        if self.registry is not None and self.sns_layers:
+        if self.registry is not None and self.cov_layers:
             projectors_by_group, spectrum_diag = self.registry.compute_all_projectors(
-                self.sns_layers,
+                self.cov_layers,
                 task_idx=task_idx + 1,  # 1-indexed
                 eigh_device=self.eigh_device,
             )
 
         for name, layer in self.adapter_layers.items():
-            if self.registry is not None and name in self.sns_layers:
+            if self.registry is not None and name in self.cov_layers:
                 group = self.registry.get_group_for_layer(name, layer)
                 U_r, d_r = projectors_by_group.get(group, (None, None))
                 layer.prepare_for_task(U_r_cpu=U_r, d_r_cpu=d_r)
@@ -245,7 +251,7 @@ class CLIPContinualTrainer:
         """Step C: Losslessly merge all layers into FP32 CPU master & compute mean Effective Rank."""
         eranks: List[float] = []
         for name, layer in self.adapter_layers.items():
-            if self.registry is not None and name in self.sns_layers:
+            if self.registry is not None and name in self.cov_layers:
                 group = self.registry.get_group_for_layer(name, layer)
                 U_r, d_r = projectors_by_group.get(group, (None, None))
                 delta_w = layer.merge_after_task(U_r_cpu=U_r, d_r_cpu=d_r)

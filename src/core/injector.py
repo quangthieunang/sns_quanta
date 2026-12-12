@@ -150,10 +150,15 @@ def decompose_openai_clip_attention(
 
 class LoRALinear(nn.Linear):
     """
-    Clean, AMP-safe LoRA drop-in linear layer (baseline for Phase 0 & Sequential LoRA CL).
+    Unified, AMP-safe LoRA drop-in linear layer supporting 3 Continual Learning baselines:
+    - `lora_mode="standard"` (`lora`): Sequential LoRA (both A & B trainable, no projection)
+    - `lora_mode="null_space"` (`null_space_lora`): Soft Input Null-Space Projection P_{t-1} + LoRA
+          y = W_{t-1} x + (alpha/r) B_t A_t P_{t-1} x,  P_{t-1} = I - U_r diag(d_r) U_r^T
+    - `lora_mode="keeplora"` (`keeplora`, ICLR 2026): Hard orthogonal complement projection of
+          frozen A_t onto {M'_{t-1}}^perp (A_t U_r = 0) with only B_t trainable (Proposition 1).
 
-    Uses FP32 trainable `lora_A` and `lora_B` with optional CPU FP32 master weight merging,
-    matching the exact interface (`prepare_for_task`, `merge_after_task`) of SNSQuanTALinear.
+    Uses FP32 trainable parameters and CPU FP32 master weight merging (0% inference overhead),
+    matching the exact continual interface (`prepare_for_task`, `merge_after_task`) of SNSQuanTALinear.
     """
 
     def __init__(
@@ -163,15 +168,26 @@ class LoRALinear(nn.Linear):
         r: int = 8,
         lora_alpha: float = 16.0,
         lora_dropout: float = 0.0,
+        lora_mode: str = "standard",
+        r_null: int = 0,
+        damping_lambda: float = 1.0,
+        shared_input_group: Optional[str] = None,
         bias: bool = True,
         fp32_master: bool = True,
         device=None,
         dtype=None,
     ):
         super().__init__(in_features, out_features, bias=bias, device=device, dtype=dtype)
+        if lora_mode not in ("standard", "null_space", "keeplora"):
+            raise ValueError(f"Unsupported lora_mode={lora_mode!r}")
+
         self.r: int = int(r)
         self.lora_alpha: float = float(lora_alpha)
         self.scaling: float = self.lora_alpha / max(self.r, 1)
+        self.lora_mode: str = lora_mode
+        self.r_null: int = int(r_null)
+        self.damping_lambda: float = float(damping_lambda)
+        self.shared_input_group: Optional[str] = shared_input_group
         self.fp32_master: bool = bool(fp32_master)
         self.lora_dropout = nn.Dropout(p=lora_dropout) if lora_dropout > 0.0 else nn.Identity()
 
@@ -186,6 +202,10 @@ class LoRALinear(nn.Linear):
         self.lora_B = nn.Parameter(
             torch.zeros((out_features, self.r), device=self.weight.device, dtype=torch.float32)
         )
+        # Lightweight GPU projector buffers (used only by `null_space` mode)
+        self.register_buffer("U_r", None, persistent=False)
+        self.register_buffer("d_r", None, persistent=False)
+
         self.weight.requires_grad = False
         if self.bias is not None:
             self.bias.requires_grad = False
@@ -199,6 +219,10 @@ class LoRALinear(nn.Linear):
         r: int = 8,
         lora_alpha: float = 16.0,
         lora_dropout: float = 0.0,
+        lora_mode: str = "standard",
+        r_null: int = 0,
+        damping_lambda: float = 1.0,
+        shared_input_group: Optional[str] = None,
         fp32_master: bool = True,
     ) -> "LoRALinear":
         layer = cls(
@@ -207,6 +231,10 @@ class LoRALinear(nn.Linear):
             r=r,
             lora_alpha=lora_alpha,
             lora_dropout=lora_dropout,
+            lora_mode=lora_mode,
+            r_null=r_null,
+            damping_lambda=damping_lambda,
+            shared_input_group=shared_input_group,
             bias=linear.bias is not None,
             fp32_master=fp32_master,
             device=linear.weight.device,
@@ -224,32 +252,103 @@ class LoRALinear(nn.Linear):
         nn.init.kaiming_uniform_(self.lora_A, a=math.sqrt(5))
         nn.init.zeros_(self.lora_B)
 
+    @staticmethod
+    def _apply_right_projector(
+        mat: torch.Tensor,
+        U_r: Optional[torch.Tensor],
+        d_r: Optional[torch.Tensor],
+    ) -> torch.Tensor:
+        if U_r is None or d_r is None:
+            return mat
+        return mat - (((mat @ U_r) * d_r) @ U_r.transpose(0, 1))
+
     @torch.no_grad()
     def prepare_for_task(self, U_r_cpu=None, d_r_cpu=None) -> None:
         self._reset_lora()
-        self.lora_A.requires_grad = True
-        self.lora_B.requires_grad = True
+        device = self.weight.device
+        w_dtype = self.weight.dtype
+
+        if self.lora_mode == "null_space" and U_r_cpu is not None and d_r_cpu is not None:
+            U_r_f32 = U_r_cpu.to(device="cpu", dtype=torch.float32)
+            d_r_f32 = d_r_cpu.to(device="cpu", dtype=torch.float32)
+            if not (torch.isfinite(U_r_f32).all() and torch.isfinite(d_r_f32).all()):
+                raise RuntimeError("Non-finite spectral projector (U_r / d_r) passed to LoRALinear.prepare_for_task().")
+            proj_dtype = torch.float32 if w_dtype == torch.float16 else w_dtype
+            self.U_r = U_r_f32.to(device=device, dtype=proj_dtype)
+            self.d_r = d_r_f32.to(device=device, dtype=proj_dtype)
+            self.lora_A.requires_grad = True
+            self.lora_B.requires_grad = True
+        elif self.lora_mode == "keeplora":
+            # KeepLoRA (ICLR 2026): project A_t into orthogonal complement {M'_{t-1}}^perp
+            # so A_t U_r = 0 exactly, and freeze A_t while training only B_t (Proposition 1).
+            self.U_r = None
+            self.d_r = None
+            if U_r_cpu is not None:
+                U_r_f32 = U_r_cpu.to(device="cpu", dtype=torch.float32)
+                if not torch.isfinite(U_r_f32).all():
+                    raise RuntimeError("Non-finite U_r passed to KeepLoRA prepare_for_task().")
+                a_cpu = self.lora_A.detach().to(device="cpu", dtype=torch.float32)
+                orig_norms = a_cpu.norm(dim=1, keepdim=True).clamp_min(1e-8)
+                # Orthogonal projection: A_proj = A - (A U_r) U_r^T (applied twice for numerical precision)
+                a_proj = a_cpu - (a_cpu @ U_r_f32) @ U_r_f32.transpose(0, 1)
+                a_proj = a_proj - (a_proj @ U_r_f32) @ U_r_f32.transpose(0, 1)
+                proj_norms = a_proj.norm(dim=1, keepdim=True).clamp_min(1e-8)
+                a_proj = a_proj * (orig_norms / proj_norms)
+                self.lora_A.data.copy_(a_proj.to(device=device, dtype=torch.float32))
+            self.lora_A.requires_grad = False
+            self.lora_B.requires_grad = True
+        else:
+            self.U_r = None
+            self.d_r = None
+            self.lora_A.requires_grad = True
+            self.lora_B.requires_grad = True
+
         self.is_merged = False
 
     @torch.no_grad()
     def get_effective_delta_w(self, U_r_cpu=None, d_r_cpu=None) -> torch.Tensor:
         a = self.lora_A.detach().to(device="cpu", dtype=torch.float32)
         b = self.lora_B.detach().to(device="cpu", dtype=torch.float32)
-        return self.scaling * (b @ a)
+        delta_raw = self.scaling * (b @ a)
+        if self.lora_mode == "null_space":
+            if U_r_cpu is None and self.U_r is not None:
+                U_r_f32 = self.U_r.detach().to(device="cpu", dtype=torch.float32)
+                d_r_f32 = self.d_r.detach().to(device="cpu", dtype=torch.float32)
+            elif U_r_cpu is not None and d_r_cpu is not None:
+                U_r_f32 = U_r_cpu.to(device="cpu", dtype=torch.float32)
+                d_r_f32 = d_r_cpu.to(device="cpu", dtype=torch.float32)
+            else:
+                U_r_f32, d_r_f32 = None, None
+            return self._apply_right_projector(delta_raw, U_r_f32, d_r_f32)
+        return delta_raw
 
     @torch.no_grad()
     def merge_after_task(self, U_r_cpu=None, d_r_cpu=None) -> torch.Tensor:
         if self.is_merged:
             return torch.zeros(self.out_features, self.in_features, dtype=torch.float32)
-        delta_w = self.get_effective_delta_w()
+        delta_w = self.get_effective_delta_w(U_r_cpu=U_r_cpu, d_r_cpu=d_r_cpu)
+        if not torch.isfinite(delta_w).all():
+            bad = int((~torch.isfinite(delta_w)).sum().item())
+            raise RuntimeError(f"Non-finite delta_w in LoRALinear.merge_after_task() ({bad} entries).")
         if self.fp32_master:
             self._w_master_cpu.add_(delta_w)
             self.weight.data.copy_(self._w_master_cpu.to(device=self.weight.device, dtype=self.weight.dtype))
         else:
             self.weight.data.add_(delta_w.to(device=self.weight.device, dtype=self.weight.dtype))
             self._w_master_cpu = self.weight.detach().to(device="cpu", dtype=torch.float32).clone()
+        self.U_r = None
+        self.d_r = None
         self.is_merged = True
         return delta_w
+
+    def _project_input(self, x: torch.Tensor) -> torch.Tensor:
+        if self.U_r is None or self.d_r is None:
+            return x
+        x_f32 = x.float()
+        U_r = self.U_r if self.U_r.dtype == torch.float32 else self.U_r.float()
+        d_r = self.d_r if self.d_r.dtype == torch.float32 else self.d_r.float()
+        proj = x_f32 - (((x_f32 @ U_r) * d_r) @ U_r.transpose(0, 1))
+        return proj.to(dtype=x.dtype)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         w = self.weight if self.weight.dtype == x.dtype else self.weight.to(dtype=x.dtype)
@@ -259,9 +358,10 @@ class LoRALinear(nn.Linear):
         out = F.linear(x, w, b)
         if self.is_merged:
             return out
-        a = self.lora_A.to(dtype=x.dtype)
-        b_mat = self.lora_B.to(dtype=x.dtype)
-        delta = F.linear(F.linear(self.lora_dropout(x), a), b_mat) * self.scaling
+        x_in = self._project_input(x) if self.lora_mode == "null_space" else x
+        a = self.lora_A.to(dtype=x_in.dtype)
+        b_mat = self.lora_B.to(dtype=x_in.dtype)
+        delta = F.linear(F.linear(self.lora_dropout(x_in), a), b_mat) * self.scaling
         return out + delta
 
     def export_continual_state(self) -> Dict[str, torch.Tensor]:
@@ -271,6 +371,8 @@ class LoRALinear(nn.Linear):
     def load_continual_state(self, state: Dict[str, torch.Tensor]) -> None:
         self._w_master_cpu = state["w_master_cpu"].to(device="cpu", dtype=torch.float32).clone()
         self.weight.data.copy_(self._w_master_cpu.to(device=self.weight.device, dtype=self.weight.dtype))
+        self.U_r = None
+        self.d_r = None
         self.is_merged = True
 
 
@@ -356,9 +458,15 @@ def inject_adapters(
     Returns:
         Ordered dict mapping full module names to injected adapter layers.
     """
-    method = method.lower()
-    if method not in ("sns_quanta", "vanilla_quanta", "lora"):
-        raise ValueError(f"Unsupported method={method!r}. Expected 'sns_quanta', 'vanilla_quanta', or 'lora'.")
+    method = method.lower().replace("-", "_")
+    alias_map = {
+        "ns_lora": "null_space_lora",
+        "keep_lora": "keeplora",
+    }
+    method = alias_map.get(method, method)
+    valid_methods = ("sns_quanta", "vanilla_quanta", "lora", "null_space_lora", "keeplora")
+    if method not in valid_methods:
+        raise ValueError(f"Unsupported method={method!r}. Expected one of {valid_methods}.")
 
     # Automatically decompose OpenAI CLIP MultiheadAttention if present inside prefix_filter
     if decompose_openai_mha:
@@ -426,11 +534,32 @@ def inject_adapters(
                 use_opt_einsum=use_opt_einsum,
             )
         else:
+            lora_mode = {
+                "lora": "standard",
+                "null_space_lora": "null_space",
+                "keeplora": "keeplora",
+            }[method]
+            eff_r_null = r_null if lora_mode in ("null_space", "keeplora") else 0
+            shared_group = (
+                (infer_shared_input_group(name) if share_qkv_covariance else name)
+                if lora_mode in ("null_space", "keeplora")
+                else None
+            )
+            eff_lora_alpha = _compute_layer_alpha(
+                base_alpha=lora_alpha,
+                layer_idx=idx,
+                total_layers=total_layers,
+                alpha_schedule=alpha_schedule,
+            )
             new_layer = LoRALinear.from_linear(
                 old_linear,
                 r=lora_r,
-                lora_alpha=lora_alpha,
+                lora_alpha=eff_lora_alpha,
                 lora_dropout=lora_dropout,
+                lora_mode=lora_mode,
+                r_null=eff_r_null,
+                damping_lambda=damping_lambda,
+                shared_input_group=shared_group,
                 fp32_master=fp32_master,
             )
 
@@ -454,6 +583,21 @@ def get_sns_quanta_layers(model: nn.Module) -> Dict[str, SNSQuanTALinear]:
         for name, mod in model.named_modules()
         if isinstance(mod, SNSQuanTALinear)
     }
+
+
+def get_covariance_layers(model: nn.Module) -> Dict[str, Union[SNSQuanTALinear, LoRALinear]]:
+    """
+    Return all adapter modules requiring input covariance tracking & spectral projection:
+    - SNSQuanTALinear with r_null > 0 (`sns_quanta`)
+    - LoRALinear with lora_mode in {"null_space", "keeplora"} (`null_space_lora`, `keeplora`)
+    """
+    out: Dict[str, Union[SNSQuanTALinear, LoRALinear]] = {}
+    for name, mod in model.named_modules():
+        if isinstance(mod, SNSQuanTALinear) and mod.r_null > 0:
+            out[name] = mod
+        elif isinstance(mod, LoRALinear) and mod.lora_mode in ("null_space", "keeplora"):
+            out[name] = mod
+    return out
 
 
 def get_adapter_layers(model: nn.Module) -> Dict[str, Union[SNSQuanTALinear, LoRALinear]]:

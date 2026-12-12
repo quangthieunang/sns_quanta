@@ -125,6 +125,8 @@ def main(args: argparse.Namespace) -> Dict[str, Any]:
 
     damping_lambda = args.damping_lambda if args.damping_lambda is not None else cfg["adapter"]["damping_lambda"]
     anchor_mu = args.anchor_mu if args.anchor_mu is not None else cfg["adapter"]["anchor_mu"]
+    lora_r = args.lora_r if args.lora_r is not None else cfg["adapter"].get("lora_r", 4)
+    lora_alpha = args.lora_alpha if args.lora_alpha is not None else cfg["adapter"].get("lora_alpha", float(lora_r * 2))
 
     inject_adapters(
         model=model,
@@ -137,8 +139,8 @@ def main(args: argparse.Namespace) -> Dict[str, Any]:
         r_null=r_null,
         damping_lambda=damping_lambda,
         quanta_dropout=cfg["adapter"].get("quanta_dropout", 0.0),
-        lora_r=cfg["adapter"].get("lora_r", 4),
-        lora_alpha=cfg["adapter"].get("lora_alpha", 8.0),
+        lora_r=lora_r,
+        lora_alpha=lora_alpha,
         lora_dropout=cfg["adapter"].get("lora_dropout", 0.0),
         share_qkv_covariance=cfg["adapter"].get("share_qkv_covariance", True),
         fp32_master=cfg["adapter"].get("fp32_master", True),
@@ -189,7 +191,14 @@ def main(args: argparse.Namespace) -> Dict[str, Any]:
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Run CLIP ViT-B/16 MTIL Continual Learning Benchmark")
     parser.add_argument("--config", type=str, default=str(ROOT_DIR / "configs/clip_mtil.yaml"))
-    parser.add_argument("--method", type=str, choices=["sns_quanta", "vanilla_quanta", "lora"], default=None)
+    parser.add_argument(
+        "--method",
+        type=str,
+        choices=["sns_quanta", "vanilla_quanta", "lora", "null_space_lora", "keeplora"],
+        default=None,
+    )
+    parser.add_argument("--lora-r", type=int, default=None, help="Override LoRA rank r (for lora / null_space_lora / keeplora)")
+    parser.add_argument("--lora-alpha", type=float, default=None, help="Override LoRA alpha scaling")
     parser.add_argument("--order", type=str, choices=["order1", "order2"], default=None)
     parser.add_argument("--tasks", nargs="+", default=None)
     parser.add_argument("--data-root", type=str, default=None)

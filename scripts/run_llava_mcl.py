@@ -431,6 +431,8 @@ def main(args: argparse.Namespace) -> Dict[str, Any]:
 
     damping_lambda = args.damping_lambda if args.damping_lambda is not None else cfg["adapter"]["damping_lambda"]
     anchor_mu = args.anchor_mu if args.anchor_mu is not None else cfg["adapter"]["anchor_mu"]
+    lora_r = args.lora_r if args.lora_r is not None else cfg["adapter"].get("lora_r", 4)
+    lora_alpha = args.lora_alpha if args.lora_alpha is not None else cfg["adapter"].get("lora_alpha", float(lora_r * 2))
     materialize_threshold = (
         args.materialize_threshold
         if args.materialize_threshold is not None
@@ -448,8 +450,8 @@ def main(args: argparse.Namespace) -> Dict[str, Any]:
         r_null=r_null,
         damping_lambda=damping_lambda,
         quanta_dropout=cfg["adapter"].get("quanta_dropout", 0.0),
-        lora_r=cfg["adapter"].get("lora_r", 4),
-        lora_alpha=cfg["adapter"].get("lora_alpha", 8.0),
+        lora_r=lora_r,
+        lora_alpha=lora_alpha,
         lora_dropout=cfg["adapter"].get("lora_dropout", 0.0),
         share_qkv_covariance=cfg["adapter"].get("share_qkv_covariance", True),
         fp32_master=cfg["adapter"].get("fp32_master", True),
@@ -484,6 +486,7 @@ def main(args: argparse.Namespace) -> Dict[str, Any]:
         "trace_normalize": cfg["adapter"].get("trace_normalize", True),
         "projection_mode": args.projection_mode or cfg["adapter"].get("projection_mode", "soft"),
         "time_scaling": cfg["adapter"].get("time_scaling", "none"),
+        "pretrained_prior_beta": cfg["adapter"].get("pretrained_prior_beta", 0.0),
         "eigh_device": args.eigh_device or cfg["training"].get("eigh_device", "cpu"),
         "erank_device": args.eigh_device or cfg["training"].get("erank_device", cfg["training"].get("eigh_device", "cpu")),
         "log_interval_steps": (
@@ -516,7 +519,14 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Run LLaVA-1.5-7B MCL Benchmark (MLLM-DCL / UCIT)")
     parser.add_argument("--config", type=str, default=str(ROOT_DIR / "configs/llava_mcl.yaml"))
     parser.add_argument("--benchmark", type=str, choices=["mllm_dcl", "ucit"], default=None)
-    parser.add_argument("--method", type=str, choices=["sns_quanta", "vanilla_quanta", "lora"], default=None)
+    parser.add_argument(
+        "--method",
+        type=str,
+        choices=["sns_quanta", "vanilla_quanta", "lora", "null_space_lora", "keeplora"],
+        default=None,
+    )
+    parser.add_argument("--lora-r", type=int, default=None, help="Override LoRA rank r (for lora / null_space_lora / keeplora)")
+    parser.add_argument("--lora-alpha", type=float, default=None, help="Override LoRA alpha scaling")
     parser.add_argument("--tasks", nargs="+", default=None)
     parser.add_argument("--output-dir", type=str, default=None)
     parser.add_argument("--epochs", type=int, default=None)
