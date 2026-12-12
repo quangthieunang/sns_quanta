@@ -66,6 +66,44 @@ MTIL_TEMPLATES: Dict[str, List[str]] = {
     "SUN397": ["a photo of a {}."],
 }
 
+# Official 0-indexed Oxford 102 Flowers class names matching torchvision.datasets.Flowers102
+FLOWERS102_CLASSES: List[str] = [
+    "pink primrose", "hard-leaved pocket orchid", "canterbury bells", "sweet pea",
+    "english marigold", "tiger lily", "moon orchid", "bird of paradise",
+    "monkshood", "globe thistle", "snapdragon", "colt's foot",
+    "king protea", "spear thistle", "yellow iris", "globe-flower",
+    "purple coneflower", "peruvian lily", "balloon flower", "giant white arum lily",
+    "fire lily", "pincushion flower", "fritillary", "red ginger",
+    "grape hyacinth", "corn poppy", "prince of wales feathers", "stemless gentian",
+    "artichoke", "sweet william", "carnation", "garden phlox",
+    "love in the mist", "mexican aster", "alpine sea holly", "ruby-lipped cattleya",
+    "cape flower", "great masterwort", "siam tulip", "lenten rose",
+    "barbeton daisy", "daffodil", "sword lily", "poinsettia",
+    "bolero deep blue", "wallflower", "marigold", "buttercup",
+    "oxeye daisy", "common dandelion", "petunia", "wild pansy",
+    "primula", "sunflower", "pelargonium", "bishop of llandaff",
+    "gaura", "geranium", "orange dahlia", "pink-yellow dahlia?",
+    "cautleya spicata", "japanese anemone", "black-eyed susan", "silverbush",
+    "californian poppy", "osteospermum", "spring crocus", "bearded iris",
+    "windflower", "tree poppy", "gazania", "azalea",
+    "water lily", "rose", "thorn apple", "morning glory",
+    "passion flower", "lotus", "toad lily", "anthurium",
+    "frangipani", "clematis", "hibiscus", "columbine",
+    "desert-rose", "tree mallow", "magnolia", "cyclamen",
+    "watercress", "canna lily", "hippeastrum", "bee balm",
+    "ball moss", "foxglove", "bougainvillea", "camellia",
+    "mallow", "mexican petunia", "bromelia", "blanket flower",
+    "trumpet creeper", "blackberry lily",
+]
+
+# Reliable Hugging Face mirrors for MTIL datasets whose torchvision URLs are broken/flaky/huge
+HF_MTIL_MIRRORS: Dict[str, str] = {
+    "StanfordCars": "tanganke/stanford_cars",
+    "SUN397": "tanganke/sun397",
+    "Caltech101": "dpdl-benchmark/caltech101",
+    "EuroSAT": "tanganke/eurosat",
+}
+
 # Common Kaggle dataset slugs for auto-discovery under /kaggle/input/
 DEFAULT_KAGGLE_SLUGS: Dict[str, List[str]] = {
     "Aircraft": ["fgvc-aircraft", "aircraft", "mtil-datasets/Aircraft"],
@@ -142,6 +180,30 @@ class TransformSubset(Dataset):
         if self.transform is not None:
             img = self.transform(img)
         return img, int(label)
+
+
+class HFImageClassificationDataset(Dataset):
+    """Lightweight PyTorch Dataset wrapper around a Hugging Face image classification split."""
+
+    def __init__(self, hf_ds: Any, transform: Optional[Callable] = None, image_col: str = "image", label_col: str = "label"):
+        self.hf_ds = hf_ds
+        self.transform = transform
+        self.image_col = image_col
+        self.label_col = label_col
+        # Extract labels directly from Arrow column without decoding any images
+        self.targets: List[int] = [int(y) for y in hf_ds[label_col]]
+
+    def __len__(self) -> int:
+        return len(self.hf_ds)
+
+    def __getitem__(self, idx: int) -> Tuple[Any, int]:
+        row = self.hf_ds[int(idx)]
+        img = row[self.image_col]
+        if isinstance(img, Image.Image):
+            img = img.convert("RGB")
+        if self.transform is not None:
+            img = self.transform(img)
+        return img, int(row[self.label_col])
 
 
 def _extract_labels(dataset: Dataset) -> List[int]:
@@ -260,14 +322,73 @@ def resolve_dataset_root(
 
     kaggle_base = Path("/kaggle/input")
     if kaggle_base.exists():
-        for slug in DEFAULT_KAGGLE_SLUGS.get(task_name, [task_name.lower()]):
+        slugs = DEFAULT_KAGGLE_SLUGS.get(task_name, [task_name.lower()])
+        for slug in slugs:
             cand = kaggle_base / slug
             if cand.exists():
                 return cand, True
+        # Also support newer Kaggle mount path: /kaggle/input/datasets/<user>/<slug>/...
+        ds_base = kaggle_base / "datasets"
+        if ds_base.is_dir():
+            for user_dir in sorted(ds_base.iterdir()):
+                if not user_dir.is_dir():
+                    continue
+                for slug in slugs:
+                    cand = user_dir / slug
+                    if cand.exists():
+                        return cand, True
 
     local_dir = Path(data_root) / task_name
     local_dir.mkdir(parents=True, exist_ok=True)
     return local_dir, False
+
+
+def _try_load_hf_disk_pair(
+    root: Path,
+    train_transform: Callable,
+    eval_transform: Callable,
+    task_name: str,
+) -> Optional[MTILTaskData]:
+    """Support pre-saved Hugging Face `DatasetDict` on disk (train/ + test/ Arrow directories)."""
+    train_dir = root / "train"
+    test_dir = root / "test"
+    if (train_dir / "dataset_info.json").is_file() and (test_dir / "dataset_info.json").is_file():
+        from datasets import load_from_disk
+
+        tr_hf = load_from_disk(str(train_dir))
+        te_hf = load_from_disk(str(test_dir))
+        classes = list(tr_hf.features["label"].names)
+        return MTILTaskData(
+            name=task_name,
+            train_dataset=HFImageClassificationDataset(tr_hf, transform=train_transform),
+            test_dataset=HFImageClassificationDataset(te_hf, transform=eval_transform),
+            class_names=classes,
+            templates=MTIL_TEMPLATES.get(task_name, ["a photo of a {}."]),
+        )
+    return None
+
+
+def _load_from_hf_mirror(
+    task_name: str,
+    cache_dir: Path,
+    train_transform: Callable,
+    eval_transform: Callable,
+) -> MTILTaskData:
+    """Download/load a Hugging Face mirror (`train` + `test` splits) cleanly with local cache."""
+    from datasets import load_dataset
+
+    repo_id = HF_MTIL_MIRRORS[task_name]
+    hf_cache = str(cache_dir / "hf_cache")
+    tr_hf = load_dataset(repo_id, split="train", cache_dir=hf_cache)
+    te_hf = load_dataset(repo_id, split="test", cache_dir=hf_cache)
+    classes = list(tr_hf.features["label"].names)
+    return MTILTaskData(
+        name=task_name,
+        train_dataset=HFImageClassificationDataset(tr_hf, transform=train_transform),
+        test_dataset=HFImageClassificationDataset(te_hf, transform=eval_transform),
+        class_names=classes,
+        templates=MTIL_TEMPLATES.get(task_name, ["a photo of a {}."]),
+    )
 
 
 def _try_load_imagefolder_pair(
@@ -308,11 +429,14 @@ def load_single_mtil_task(
     root, is_kaggle_ro = resolve_dataset_root(task_name, data_root=data_root, kaggle_input_map=kaggle_input_map)
     allow_dl = download and (not is_kaggle_ro)
 
-    # First check if Kaggle input is already structured as ImageFolder (train/ + test/)
-    if is_kaggle_ro:
-        folder_task = _try_load_imagefolder_pair(root, train_tf, eval_tf, task_name)
-        if folder_task is not None:
-            return _maybe_cap_task(folder_task, max_train_samples, max_test_samples, seed)
+    # First check if root is already structured as ImageFolder (train/ + test/) or HF disk dataset
+    hf_disk_task = _try_load_hf_disk_pair(root, train_tf, eval_tf, task_name)
+    if hf_disk_task is not None:
+        return _maybe_cap_task(hf_disk_task, max_train_samples, max_test_samples, seed)
+
+    folder_task = _try_load_imagefolder_pair(root, train_tf, eval_tf, task_name)
+    if folder_task is not None:
+        return _maybe_cap_task(folder_task, max_train_samples, max_test_samples, seed)
 
     templates = MTIL_TEMPLATES.get(task_name, ["a photo of a {}."])
     root_str = str(root)
@@ -332,7 +456,7 @@ def load_single_mtil_task(
     elif task_name == "Flowers":
         train_ds = datasets.Flowers102(root=root_str, split="train", download=allow_dl, transform=train_tf)
         test_ds = datasets.Flowers102(root=root_str, split="test", download=allow_dl, transform=eval_tf)
-        classes = [f"flower class {i}" for i in range(102)]
+        classes = list(FLOWERS102_CLASSES)
     elif task_name == "Food":
         train_ds = datasets.Food101(root=root_str, split="train", download=allow_dl, transform=train_tf)
         test_ds = datasets.Food101(root=root_str, split="test", download=allow_dl, transform=eval_tf)
@@ -346,23 +470,49 @@ def load_single_mtil_task(
         test_ds = datasets.OxfordIIITPet(root=root_str, split="test", download=allow_dl, transform=eval_tf)
         classes = list(train_ds.classes)
     elif task_name == "StanfordCars":
-        train_ds = datasets.StanfordCars(root=root_str, split="train", download=allow_dl, transform=train_tf)
-        test_ds = datasets.StanfordCars(root=root_str, split="test", download=allow_dl, transform=eval_tf)
-        classes = list(train_ds.classes)
-    elif task_name in ("Caltech101", "EuroSAT", "SUN397"):
-        if task_name == "Caltech101":
-            full_ds = datasets.Caltech101(root=root_str, download=allow_dl)
-            classes = list(full_ds.categories)
-        elif task_name == "EuroSAT":
-            full_ds = datasets.EuroSAT(root=root_str, download=allow_dl)
+        # torchvision's StanfordCars download URL is permanently dead; use local torchvision files if
+        # already present, otherwise fall back cleanly to the Hugging Face mirror (tanganke/stanford_cars).
+        try:
+            train_ds = datasets.StanfordCars(root=root_str, split="train", download=False, transform=train_tf)
+            test_ds = datasets.StanfordCars(root=root_str, split="test", download=False, transform=eval_tf)
+            classes = list(train_ds.classes)
+        except Exception:
+            if not allow_dl:
+                raise
+            hf_task = _load_from_hf_mirror(task_name, root, train_tf, eval_tf)
+            return _maybe_cap_task(hf_task, max_train_samples, max_test_samples, seed)
+    elif task_name == "SUN397":
+        # Prefer pre-extracted local SUN397 if present; otherwise use tanganke/sun397 (13.5GB w/ official
+        # 19,850/19,850 train/test split instead of Princeton's 37GB raw archive).
+        try:
+            full_ds = datasets.SUN397(root=root_str, download=False)
             classes = list(full_ds.classes)
-        else:
-            full_ds = datasets.SUN397(root=root_str, download=allow_dl)
-            classes = list(full_ds.classes)
-        labels = _extract_labels(full_ds)
-        tr_idx, te_idx = _stratified_split_indices(labels, train_ratio=0.8, seed=seed)
-        train_ds = TransformSubset(full_ds, tr_idx, transform=train_tf)
-        test_ds = TransformSubset(full_ds, te_idx, transform=eval_tf)
+            labels = _extract_labels(full_ds)
+            tr_idx, te_idx = _stratified_split_indices(labels, train_ratio=0.8, seed=seed)
+            train_ds = TransformSubset(full_ds, tr_idx, transform=train_tf)
+            test_ds = TransformSubset(full_ds, te_idx, transform=eval_tf)
+        except Exception:
+            if not allow_dl:
+                raise
+            hf_task = _load_from_hf_mirror(task_name, root, train_tf, eval_tf)
+            return _maybe_cap_task(hf_task, max_train_samples, max_test_samples, seed)
+    elif task_name in ("Caltech101", "EuroSAT"):
+        try:
+            if task_name == "Caltech101":
+                full_ds = datasets.Caltech101(root=root_str, download=allow_dl)
+                classes = list(full_ds.categories)
+            else:
+                full_ds = datasets.EuroSAT(root=root_str, download=allow_dl)
+                classes = list(full_ds.classes)
+            labels = _extract_labels(full_ds)
+            tr_idx, te_idx = _stratified_split_indices(labels, train_ratio=0.8, seed=seed)
+            train_ds = TransformSubset(full_ds, tr_idx, transform=train_tf)
+            test_ds = TransformSubset(full_ds, te_idx, transform=eval_tf)
+        except Exception:
+            if not allow_dl:
+                raise
+            hf_task = _load_from_hf_mirror(task_name, root, train_tf, eval_tf)
+            return _maybe_cap_task(hf_task, max_train_samples, max_test_samples, seed)
     else:
         raise ValueError(f"Unsupported MTIL task_name={task_name!r}")
 

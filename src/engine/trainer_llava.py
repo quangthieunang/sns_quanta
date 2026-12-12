@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import math
 import time
-from typing import Any, Callable, Dict, List, Optional, Sequence
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import torch
@@ -97,7 +97,11 @@ class LLaVAContinualTrainer:
         self.max_new_tokens = int(config.get("max_new_tokens", 32))
         self.eval_mode = str(config.get("eval_mode", "generate"))  # "generate" or "teacher_forcing"
         self.seed = int(config.get("seed", 42))
-        self.eigh_device = str(config.get("eigh_device", "cpu"))
+        raw_eigh_dev = str(config.get("eigh_device", "cpu"))
+        self.eigh_device = self.hw.recommended_eigh_device if raw_eigh_dev == "auto" else raw_eigh_dev
+        raw_erank_dev = str(config.get("erank_device", self.eigh_device))
+        self.erank_device = self.hw.recommended_eigh_device if raw_erank_dev == "auto" else raw_erank_dev
+        self.log_interval_steps = max(1, int(config.get("log_interval_steps", 10)))
         self.max_steps_per_task = config.get("max_steps_per_task", None)
 
         self.input_device = _get_input_device(self.model, self.hw.torch_device)
@@ -163,7 +167,7 @@ class LLaVAContinualTrainer:
                 delta_w = layer.merge_after_task(U_r_cpu=U_r, d_r_cpu=d_r)
             else:
                 delta_w = layer.merge_after_task(None, None)
-            eranks.append(compute_effective_rank(delta_w))
+            eranks.append(compute_effective_rank(delta_w, device=self.erank_device))
         return float(np.mean(eranks)) if eranks else 0.0
 
     @torch.no_grad()
@@ -183,6 +187,7 @@ class LLaVAContinualTrainer:
             batch_size=self.micro_batch_size,
             shuffle=False,
             num_workers=self.num_workers,
+            pin_memory=self.hw.device.startswith("cuda"),
             collate_fn=self.train_collator,
         )
         with CovarianceCollector(self.registry, self.sns_layers) as collector:
@@ -211,6 +216,7 @@ class LLaVAContinualTrainer:
             batch_size=self.eval_batch_size,
             shuffle=False,
             num_workers=self.num_workers,
+            pin_memory=self.hw.device.startswith("cuda"),
             collate_fn=collate_fn,
         )
 
@@ -218,22 +224,32 @@ class LLaVAContinualTrainer:
             predictions: List[str] = []
             references: List[str] = []
             tokenizer = self.processor.tokenizer
-            for raw_batch in loader:
-                refs = raw_batch.get("references", [])
-                batch = self._move_batch_to_device(raw_batch)
-                gen_kwargs = self._model_forward_kwargs(batch, include_labels=False)
-                prompt_len = batch["input_ids"].shape[1]
-                with get_amp_context(self.hw):
-                    output_ids = self.model.generate(
-                        **gen_kwargs,
-                        max_new_tokens=self.max_new_tokens,
-                        do_sample=False,
-                        pad_token_id=tokenizer.pad_token_id,
-                    )
-                new_tokens = output_ids[:, prompt_len:]
-                decoded = tokenizer.batch_decode(new_tokens, skip_special_tokens=True)
-                predictions.extend(d.strip() for d in decoded)
-                references.extend(refs)
+            # Restore KV-cache during generation even if gradient_checkpointing disabled it for training
+            model_cfg = getattr(self.model, "config", None)
+            prev_use_cache = getattr(model_cfg, "use_cache", None) if model_cfg is not None else None
+            if model_cfg is not None:
+                model_cfg.use_cache = True
+            try:
+                for raw_batch in loader:
+                    refs = raw_batch.get("references", [])
+                    batch = self._move_batch_to_device(raw_batch)
+                    gen_kwargs = self._model_forward_kwargs(batch, include_labels=False)
+                    prompt_len = batch["input_ids"].shape[1]
+                    with get_amp_context(self.hw):
+                        output_ids = self.model.generate(
+                            **gen_kwargs,
+                            max_new_tokens=self.max_new_tokens,
+                            do_sample=False,
+                            use_cache=True,
+                            pad_token_id=tokenizer.pad_token_id,
+                        )
+                    new_tokens = output_ids[:, prompt_len:]
+                    decoded = tokenizer.batch_decode(new_tokens, skip_special_tokens=True)
+                    predictions.extend(d.strip() for d in decoded)
+                    references.extend(refs)
+            finally:
+                if model_cfg is not None and prev_use_cache is not None:
+                    model_cfg.use_cache = prev_use_cache
             return compute_text_generation_metrics(predictions, references, metric_type=task.metric_type)
 
         # Teacher-forcing next-token accuracy (fast fallback for synthetic / smoke models)
@@ -270,6 +286,8 @@ class LLaVAContinualTrainer:
             batch_size=self.micro_batch_size,
             shuffle=True,
             num_workers=self.num_workers,
+            pin_memory=self.hw.device.startswith("cuda"),
+            persistent_workers=(self.num_workers > 0),
             collate_fn=self.train_collator,
         )
 
@@ -279,6 +297,12 @@ class LLaVAContinualTrainer:
             opt_steps_total = min(opt_steps_total, int(self.max_steps_per_task))
         warmup_steps = max(1, int(opt_steps_total * self.warmup_ratio)) if opt_steps_total > 1 else 0
 
+        self.logger.info(
+            f"  [Train] {task.name}: samples={len(task.train_dataset):,} | "
+            f"micro_bs={self.micro_batch_size} x accum={self.grad_accum_steps} | "
+            f"epochs={self.epochs_per_task} | opt_steps={opt_steps_total}"
+        )
+
         def lr_lambda(step: int) -> float:
             if warmup_steps > 0 and step < warmup_steps:
                 return float(step + 1) / float(warmup_steps)
@@ -287,14 +311,20 @@ class LLaVAContinualTrainer:
 
         scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
         scaler = build_grad_scaler(self.hw)
-        speed = StepSpeedTracker()
+        speed = StepSpeedTracker(sync_cuda=False)
         reset_peak_vram()
 
         optimizer.zero_grad(set_to_none=True)
         running_loss = 0.0
         running_anchor = 0.0
+        window_loss = 0.0
+        window_micro = 0
         micro_count = 0
         opt_steps = 0
+        t_train_start = time.perf_counter()
+
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
 
         for _epoch in range(self.epochs_per_task):
             for raw_batch in loader:
@@ -316,7 +346,10 @@ class LLaVAContinualTrainer:
                     loss.backward()
 
                 micro_count += 1
-                running_loss += float(task_loss.item())
+                loss_val = float(task_loss.item())
+                running_loss += loss_val
+                window_loss += loss_val
+                window_micro += 1
                 running_anchor += float(anchor_loss.item())
 
                 is_accum_boundary = (micro_count % self.grad_accum_steps == 0)
@@ -334,6 +367,20 @@ class LLaVAContinualTrainer:
                     optimizer.zero_grad(set_to_none=True)
                     scheduler.step()
                     opt_steps += 1
+
+                    if opt_steps == 1 or (opt_steps % self.log_interval_steps == 0) or opt_steps == opt_steps_total:
+                        elapsed = time.perf_counter() - t_train_start
+                        sec_per_opt = elapsed / max(opt_steps, 1)
+                        eta_min = (sec_per_opt * max(0, opt_steps_total - opt_steps)) / 60.0
+                        cur_lr = optimizer.param_groups[0]["lr"]
+                        self.logger.info(
+                            f"    step {opt_steps}/{opt_steps_total} | "
+                            f"loss={window_loss / max(window_micro, 1):.4f} | "
+                            f"lr={cur_lr:.2e} | {sec_per_opt:.2f}s/opt_step | "
+                            f"ETA={eta_min:.1f}m | VRAM={get_peak_vram_mb():.0f}MB"
+                        )
+                        window_loss = 0.0
+                        window_micro = 0
 
                 speed.end_step(batch_size=batch["input_ids"].shape[0])
 
@@ -355,6 +402,9 @@ class LLaVAContinualTrainer:
             optimizer.zero_grad(set_to_none=True)
             scheduler.step()
             opt_steps += 1
+
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
 
         return {
             "train_loss": running_loss / max(micro_count, 1),
@@ -398,13 +448,27 @@ class LLaVAContinualTrainer:
 
             projectors, _ = self._prepare_all_layers(task_idx)
             train_stats = self._train_single_task(task)
+
+            t_merge = time.perf_counter()
             mean_erank = self._merge_all_layers(projectors)
+            self.logger.info(
+                f"  [Merge] Merged {len(self.adapter_layers)} layers in "
+                f"{time.perf_counter() - t_merge:.1f}s (mean erank={mean_erank:.1f}, device={self.erank_device})"
+            )
+
+            t_cov = time.perf_counter()
             self._collect_task_covariance(task, task_idx)
+            self.logger.info(f"  [Cov] Collected task covariance in {time.perf_counter() - t_cov:.1f}s")
 
             for eval_idx, eval_task in enumerate(self.tasks):
+                t_ev = time.perf_counter()
                 m = self.evaluate_task(eval_task)
                 acc_matrix[task_idx][eval_idx] = m["primary"]
                 f1_matrix[task_idx][eval_idx] = m["f1"]
+                self.logger.info(
+                    f"  [Eval {eval_idx + 1}/{T}] {eval_task.name}: "
+                    f"Primary={m['primary']:.2f}% | F1={m['f1']:.2f}% ({time.perf_counter() - t_ev:.1f}s)"
+                )
 
             duration_sec = time.perf_counter() - t0
             log_entry = {
@@ -434,6 +498,16 @@ class LLaVAContinualTrainer:
                 acc_matrix=acc_matrix,
                 task_logs=task_logs,
                 extra_state={"f1_matrix": f1_matrix},
+            )
+            self.logger.save_json(
+                {
+                    "last_completed_task_idx": task_idx,
+                    "task_names": task_names,
+                    "accuracy_matrix": acc_matrix,
+                    "f1_matrix": f1_matrix,
+                    "task_logs": task_logs,
+                },
+                filename=f"llava_mcl_{self.method}_partial.json",
             )
             cleanup_cuda()
 

@@ -13,6 +13,7 @@ Supports:
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 from pathlib import Path
 from typing import Any, Dict
@@ -38,8 +39,14 @@ def load_clip_backbone(cfg: Dict[str, Any], hw):
         from transformers import CLIPModel, CLIPProcessor
 
         model_name = cfg["model"]["model_name"]
-        processor = CLIPProcessor.from_pretrained(model_name)
-        model = CLIPModel.from_pretrained(model_name)
+        local_only = bool(
+            cfg["model"].get("local_files_only", False)
+            or os.environ.get("HF_HUB_OFFLINE") == "1"
+            or os.environ.get("TRANSFORMERS_OFFLINE") == "1"
+            or Path(model_name).is_dir()
+        )
+        processor = CLIPProcessor.from_pretrained(model_name, local_files_only=local_only)
+        model = CLIPModel.from_pretrained(model_name, local_files_only=local_only)
         model.to(device=hw.torch_device, dtype=hw.amp_dtype if hw.device.startswith("cuda") else torch.float32)
         return model, processor, cfg["model"].get("prefix_filter", "vision_model")
 
@@ -59,6 +66,13 @@ def load_clip_backbone(cfg: Dict[str, Any], hw):
 def main(args: argparse.Namespace) -> Dict[str, Any]:
     with open(args.config, "r", encoding="utf-8") as f:
         cfg = yaml.safe_load(f)
+
+    if args.model_name:
+        cfg["model"]["model_name"] = args.model_name
+    if args.local_files_only:
+        cfg["model"]["local_files_only"] = True
+        os.environ["HF_HUB_OFFLINE"] = "1"
+        os.environ["TRANSFORMERS_OFFLINE"] = "1"
 
     seed = args.seed if args.seed is not None else int(cfg.get("seed", 42))
     seed_everything(seed)
@@ -189,6 +203,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--max-steps", type=int, default=None)
     parser.add_argument("--max-train-samples", type=int, default=None)
     parser.add_argument("--max-test-samples", type=int, default=None)
+    parser.add_argument("--model-name", type=str, default=None, help="Override HF CLIP model id or local offline directory")
+    parser.add_argument("--local-files-only", action="store_true", help="Strict offline mode (no HuggingFace network calls)")
     parser.add_argument("--no-resume", action="store_true")
     parser.add_argument("--synthetic", action="store_true")
     return parser.parse_args()

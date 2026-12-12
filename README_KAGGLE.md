@@ -70,10 +70,24 @@ python scripts/run_llava_mcl.py --config configs/llava_mcl.yaml --benchmark mllm
 
 ---
 
-## 4. Kết quả Đầu ra Tự động
+## 4. Chạy Offline trên Kaggle RTX PRO 6000 (96 GB VRAM, Internet OFF)
+
+1. **Đóng gói Weights & Wheels 1 lần (CPU + Internet ON):**
+   - Upload/mở `notebooks/kaggle_pack_llava_offline.ipynb` trên Kaggle với **Accelerator: None (CPU)** và **Internet: ON**.
+   - Bấm **Save Version → Save & Run All** để tải sẵn `llava-1.5-7b-hf` (safetensors, ~14 GB) và wheel `opt_einsum` (không động tới `torch` có sẵn của môi trường Blackwell).
+2. **Upload Codebase:**
+   - Nén thư mục `sns_quanta_benchmark/` mới nhất và upload thành Kaggle Dataset `sns-quanta-benchmark`.
+3. **Train trên RTX PRO 6000 (Internet: OFF):**
+   - Mở `notebooks/kaggle_llava_mcl.ipynb` → chọn **GPU RTX PRO 6000**, **Internet: OFF**.
+   - **Add Input:** (a) dataset `ucit-llava-mcl` / `mllm-dcl-llava-mcl`, (b) dataset `sns-quanta-benchmark`, (c) Output của notebook `kaggle_pack_llava_offline`.
+   - Giữ `OFFLINE_MODE = True` và bấm **Run All**. Notebook sẽ tự nhận diện GPU 96 GB BF16, tự tắt `gradient_checkpointing`, đặt `micro_batch_size=4`, `grad_accum_steps=8`, `eval_batch_size=16`, `eigh_device=cuda:0`, `materialize_threshold=256`, bật KV-cache khi eval và in log tiến độ mỗi 10 optimizer steps.
+
+---
+
+## 5. Kết quả Đầu ra Tự động
 Mọi lần chạy sẽ tự động xuất ra thư mục `output_dir`:
 - `*_matrix.csv`: Ma trận độ chính xác $T \times T$ ($a_t^{(i)}$).
 - `*_tasks.csv`: Loss, Effective Rank $\operatorname{erank}(\Delta W_t)$, `step_ms`, `peak_vram_mb` từng tác vụ.
-- `*.json`: Toàn bộ dữ liệu thô + cấu hình tái lập thí nghiệm.
+- `*.json` & `*_partial.json`: Toàn bộ dữ liệu thô + kết quả từng phần cập nhật ngay sau mỗi task.
 - `*.md`: Bảng Markdown tổng hợp sẵn (`Transfer`, `Average`, `PostAverage`, `Last`, `BWT`, `Forgetting`, `Effective Rank`) có thể dán trực tiếp vào báo cáo/paper.
 - `checkpoints/cl_state_latest.pt`: Checkpoint nguyên tử để Auto-Resume khi vượt quá 12h.

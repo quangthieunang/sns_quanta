@@ -77,16 +77,30 @@ def compute_cl_metrics(acc_matrix: Sequence[Sequence[float]]) -> Dict[str, Any]:
 
 
 @torch.no_grad()
-def compute_effective_rank(matrix: torch.Tensor, eps: float = 1e-12) -> float:
+def compute_effective_rank(
+    matrix: torch.Tensor,
+    eps: float = 1e-12,
+    device: str = "cpu",
+) -> float:
     """
     Compute the Roy-Vetterli Effective Rank (Proposal Section 7.2):
         p_i = s_i / sum_j s_j,    erank(M) = exp(-sum_i p_i ln p_i)
     where s_i are singular values of M.
     """
-    mat = matrix.detach().to(device="cpu", dtype=torch.float32)
-    if mat.ndim != 2:
-        raise ValueError(f"Expected 2D matrix for effective rank, got shape {tuple(mat.shape)}.")
-    svals = torch.linalg.svdvals(mat)
+    if matrix.ndim != 2:
+        raise ValueError(f"Expected 2D matrix for effective rank, got shape {tuple(matrix.shape)}.")
+    use_gpu = str(device).startswith("cuda") and torch.cuda.is_available()
+    if use_gpu:
+        try:
+            mat = matrix.detach().to(device=device, dtype=torch.float32)
+            svals = torch.linalg.svdvals(mat)
+        except RuntimeError:
+            torch.cuda.empty_cache()
+            mat = matrix.detach().to(device="cpu", dtype=torch.float32)
+            svals = torch.linalg.svdvals(mat)
+    else:
+        mat = matrix.detach().to(device="cpu", dtype=torch.float32)
+        svals = torch.linalg.svdvals(mat)
     total = float(svals.sum().item())
     if total <= eps:
         return 0.0
@@ -174,21 +188,22 @@ def compute_text_generation_metrics(
 class StepSpeedTracker:
     """Lightweight wall-clock timer for measuring ms/step and samples/sec."""
 
-    def __init__(self):
+    def __init__(self, sync_cuda: bool = True):
+        self.sync_cuda: bool = bool(sync_cuda)
         self.total_time: float = 0.0
         self.total_steps: int = 0
         self.total_samples: int = 0
         self._start: Optional[float] = None
 
     def start_step(self) -> None:
-        if torch.cuda.is_available():
+        if self.sync_cuda and torch.cuda.is_available():
             torch.cuda.synchronize()
         self._start = time.perf_counter()
 
     def end_step(self, batch_size: int = 1) -> None:
         if self._start is None:
             return
-        if torch.cuda.is_available():
+        if self.sync_cuda and torch.cuda.is_available():
             torch.cuda.synchronize()
         self.total_time += time.perf_counter() - self._start
         self.total_steps += 1

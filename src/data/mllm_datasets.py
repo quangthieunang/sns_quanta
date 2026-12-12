@@ -82,8 +82,29 @@ def _extract_qa_pair(item: Dict[str, Any]) -> Tuple[str, str]:
         prompt = human_turns[0] if human_turns else ""
         answer = gpt_turns[0] if gpt_turns else ""
     else:
-        prompt = str(item.get("question", item.get("prompt", item.get("instruction", ""))))
-        answer = str(item.get("answer", item.get("label", item.get("output", item.get("caption", "")))))
+        prompt = str(
+            item.get(
+                "question",
+                item.get(
+                    "text",
+                    item.get("prompt", item.get("instruction", "")),
+                ),
+            )
+        )
+        raw_ans = item.get(
+            "answer",
+            item.get(
+                "label",
+                item.get(
+                    "output",
+                    item.get("caption", item.get("ground_truth", "")),
+                ),
+            ),
+        )
+        if isinstance(raw_ans, list):
+            answer = str(raw_ans[0]) if raw_ans else ""
+        else:
+            answer = str(raw_ans)
 
     # Ensure standard LLaVA `<image>` placeholder is present when an image exists
     if item.get("image") and "<image>" not in prompt:
@@ -136,6 +157,45 @@ class MLLMInstructionDataset(Dataset):
 
     def __len__(self) -> int:
         return len(self.records)
+
+    def validate_images(self, sample_limit: Optional[int] = None) -> Dict[str, Any]:
+        """
+        Fast fail-fast preflight check verifying image paths exist on disk and prompts parse non-empty.
+        Uses evenly spaced indices when `sample_limit` is smaller than dataset size.
+        """
+        n = len(self.records)
+        if n == 0:
+            return {"checked": 0, "found": 0, "missing_examples": [], "empty_prompts": 0}
+        if sample_limit is not None and sample_limit > 0 and n > sample_limit:
+            indices = np.linspace(0, n - 1, num=sample_limit, dtype=int).tolist()
+        else:
+            indices = list(range(n))
+
+        checked = 0
+        found = 0
+        empty_prompts = 0
+        missing_examples: List[str] = []
+        for idx in indices:
+            item = self.records[idx]
+            prompt, _ = _extract_qa_pair(item)
+            if not prompt.replace("<image>", "").strip():
+                empty_prompts += 1
+            img_field = item.get("image")
+            if not img_field:
+                continue
+            checked += 1
+            if _resolve_image_path(img_field, self.image_roots) is not None or self.fallback_blank_image:
+                found += 1
+            elif len(missing_examples) < 3:
+                missing_examples.append(str(img_field))
+
+        return {
+            "checked": checked,
+            "found": found,
+            "missing_examples": missing_examples,
+            "empty_prompts": empty_prompts,
+            "image_roots": [str(r) for r in self.image_roots],
+        }
 
     def __getitem__(self, idx: int) -> Dict[str, Any]:
         item = self.records[idx]
@@ -305,6 +365,50 @@ def load_mllm_benchmark(
             )
         )
     return specs
+
+
+def validate_mllm_tasks(
+    tasks: Sequence[MLLMTaskSpec],
+    sample_limit_train: int = 64,
+    sample_limit_eval: Optional[int] = None,
+    logger: Optional[Any] = None,
+) -> None:
+    """
+    Preflight-validate all tasks before loading LLaVA weights or starting training.
+    Prevents discovering missing images hours into a continual learning run.
+    """
+    errors: List[str] = []
+    for task in tasks:
+        for split_name, ds, limit in (
+            ("train", task.train_dataset, sample_limit_train),
+            ("eval", task.eval_dataset, sample_limit_eval),
+        ):
+            if not isinstance(ds, MLLMInstructionDataset):
+                continue
+            stats = ds.validate_images(sample_limit=limit)
+            msg = (
+                f"  [Preflight] {task.name} ({split_name}): "
+                f"images {stats['found']}/{stats['checked']} OK"
+            )
+            if stats["empty_prompts"] > 0:
+                msg += f" | WARN empty_prompts={stats['empty_prompts']}"
+            if logger is not None:
+                logger.info(msg)
+            if stats["checked"] > 0 and stats["found"] < stats["checked"]:
+                missing_cnt = stats["checked"] - stats["found"]
+                errors.append(
+                    f"- {task.name} [{split_name}]: {missing_cnt}/{stats['checked']} checked images missing "
+                    f"(e.g. {stats['missing_examples']}) under {stats['image_roots']}"
+                )
+    if errors:
+        detail = "\n".join(errors)
+        raise FileNotFoundError(
+            "Dataset preflight validation failed BEFORE training (missing images):\n"
+            f"{detail}\n"
+            "Hint: HaiyangGuo/UCIT on HuggingFace only bundles images for ImageNet-R and Flickr30k "
+            "(ArxivQA, VizWiz, IconQA, CLEVR-Math images must be downloaded separately from their "
+            "upstream sources, or use --tasks ImageNet-R Flickr30k / benchmark mllm_dcl)."
+        )
 
 
 def sample_mllm_subset(dataset: Dataset, max_samples: int = 512, seed: int = 42) -> Dataset:

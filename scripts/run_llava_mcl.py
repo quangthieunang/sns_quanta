@@ -14,6 +14,7 @@ Engineered for Kaggle T4x2 (2x16GB FP16 + GradScaler) and A100/L4 (BF16):
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 import tarfile
 import zipfile
@@ -36,6 +37,7 @@ from src.data.mllm_datasets import (
     MLLMTaskSpec,
     SyntheticMLLMDataset,
     load_mllm_benchmark,
+    validate_mllm_tasks,
 )
 from src.engine.trainer_llava import LLaVAContinualTrainer
 from src.utils.hardware import build_llava_max_memory, detect_hardware, seed_everything
@@ -130,21 +132,42 @@ def load_llava_model_and_processor(cfg: Dict[str, Any], hw):
     from transformers import AutoProcessor, LlavaForConditionalGeneration
 
     model_name = cfg["model"]["model_name"]
-    processor = AutoProcessor.from_pretrained(model_name)
+    local_only = bool(
+        cfg["model"].get("local_files_only", False)
+        or os.environ.get("HF_HUB_OFFLINE") == "1"
+        or os.environ.get("TRANSFORMERS_OFFLINE") == "1"
+        or Path(model_name).is_dir()
+    )
+    if local_only:
+        os.environ["HF_HUB_OFFLINE"] = "1"
+        os.environ["TRANSFORMERS_OFFLINE"] = "1"
+
+    if hw.compute_capability is not None and hw.compute_capability[0] >= 8:
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+
+    processor = AutoProcessor.from_pretrained(model_name, local_files_only=local_only)
     if processor.tokenizer.pad_token is None:
         processor.tokenizer.pad_token = processor.tokenizer.eos_token
 
-    reserve_gb = float(cfg["model"].get("reserve_vram_gb_per_gpu", 2.0))
-    max_memory = build_llava_max_memory(hw, reserve_gb=reserve_gb)
-    device_map = cfg["model"].get("device_map", "auto") if hw.num_gpus > 0 else None
+    raw_device_map = cfg["model"].get("device_map", "auto")
+    load_kwargs: Dict[str, Any] = {
+        "torch_dtype": hw.amp_dtype if hw.device.startswith("cuda") else torch.float32,
+        "low_cpu_mem_usage": True,
+        "local_files_only": local_only,
+    }
+    if hw.num_gpus == 1 and (
+        raw_device_map in ("cuda:0", "cuda")
+        or (hw.vram_gb_per_gpu and hw.vram_gb_per_gpu[0] >= 40.0)
+    ):
+        # Single high-VRAM GPU (e.g. RTX PRO 6000 96GB / A100-80G / H100): keep entire 7B model on cuda:0
+        load_kwargs["device_map"] = {"": 0}
+    elif hw.num_gpus > 0:
+        reserve_gb = float(cfg["model"].get("reserve_vram_gb_per_gpu", 2.0))
+        load_kwargs["device_map"] = raw_device_map
+        load_kwargs["max_memory"] = build_llava_max_memory(hw, reserve_gb=reserve_gb)
 
-    model = LlavaForConditionalGeneration.from_pretrained(
-        model_name,
-        torch_dtype=hw.amp_dtype if hw.device.startswith("cuda") else torch.float32,
-        device_map=device_map,
-        max_memory=max_memory,
-        low_cpu_mem_usage=True,
-    )
+    model = LlavaForConditionalGeneration.from_pretrained(model_name, **load_kwargs)
 
     if cfg["model"].get("gradient_checkpointing", True):
         model.config.use_cache = False
@@ -329,6 +352,15 @@ def main(args: argparse.Namespace) -> Dict[str, Any]:
     with open(args.config, "r", encoding="utf-8") as f:
         cfg = yaml.safe_load(f)
 
+    if args.model_name:
+        cfg["model"]["model_name"] = args.model_name
+    if args.local_files_only:
+        cfg["model"]["local_files_only"] = True
+        os.environ["HF_HUB_OFFLINE"] = "1"
+        os.environ["TRANSFORMERS_OFFLINE"] = "1"
+    if args.no_grad_ckpt:
+        cfg["model"]["gradient_checkpointing"] = False
+
     seed = args.seed if args.seed is not None else int(cfg.get("seed", 42))
     seed_everything(seed)
 
@@ -373,6 +405,7 @@ def main(args: argparse.Namespace) -> Dict[str, Any]:
             max_eval_samples=args.max_eval_samples or cfg["data"].get("max_eval_samples"),
             seed=seed,
         )
+        validate_mllm_tasks(tasks, sample_limit_train=64, sample_limit_eval=None, logger=logger)
         model, processor = load_llava_model_and_processor(cfg, hw)
         img_tok_idx = int(getattr(model.config, "image_token_index", cfg["model"].get("image_token_index", 32000)))
         num_img_toks = int(cfg["model"].get("num_image_tokens", 576))
@@ -398,6 +431,11 @@ def main(args: argparse.Namespace) -> Dict[str, Any]:
 
     damping_lambda = args.damping_lambda if args.damping_lambda is not None else cfg["adapter"]["damping_lambda"]
     anchor_mu = args.anchor_mu if args.anchor_mu is not None else cfg["adapter"]["anchor_mu"]
+    materialize_threshold = (
+        args.materialize_threshold
+        if args.materialize_threshold is not None
+        else cfg["adapter"].get("materialize_threshold", 2048)
+    )
 
     inject_adapters(
         model=model,
@@ -415,7 +453,7 @@ def main(args: argparse.Namespace) -> Dict[str, Any]:
         lora_dropout=cfg["adapter"].get("lora_dropout", 0.0),
         share_qkv_covariance=cfg["adapter"].get("share_qkv_covariance", True),
         fp32_master=cfg["adapter"].get("fp32_master", True),
-        materialize_threshold=cfg["adapter"].get("materialize_threshold", 2048),
+        materialize_threshold=materialize_threshold,
         use_opt_einsum=cfg["adapter"].get("use_opt_einsum", True),
     )
 
@@ -425,10 +463,20 @@ def main(args: argparse.Namespace) -> Dict[str, Any]:
         "lr": args.lr if args.lr is not None else cfg["training"]["lr"],
         "weight_decay": cfg["training"].get("weight_decay", 0.0),
         "epochs_per_task": args.epochs if args.epochs is not None else cfg["training"]["epochs_per_task"],
-        "micro_batch_size": 4 if args.synthetic else cfg["training"]["micro_batch_size"],
-        "grad_accum_steps": 2 if args.synthetic else cfg["training"]["grad_accum_steps"],
-        "eval_batch_size": 4 if args.synthetic else cfg["training"]["eval_batch_size"],
-        "num_workers": 0 if args.synthetic else cfg["training"]["num_workers"],
+        "micro_batch_size": (
+            4 if args.synthetic else (args.micro_batch_size or cfg["training"]["micro_batch_size"])
+        ),
+        "grad_accum_steps": (
+            2 if args.synthetic else (args.grad_accum_steps or cfg["training"]["grad_accum_steps"])
+        ),
+        "eval_batch_size": (
+            4 if args.synthetic else (args.eval_batch_size or cfg["training"]["eval_batch_size"])
+        ),
+        "num_workers": (
+            0
+            if args.synthetic
+            else (args.num_workers if args.num_workers is not None else cfg["training"]["num_workers"])
+        ),
         "warmup_ratio": cfg["training"].get("warmup_ratio", 0.03),
         "max_grad_norm": cfg["training"].get("max_grad_norm", 1.0),
         "cov_max_samples": 32 if args.synthetic else cfg["training"].get("cov_max_samples", 512),
@@ -436,7 +484,13 @@ def main(args: argparse.Namespace) -> Dict[str, Any]:
         "trace_normalize": cfg["adapter"].get("trace_normalize", True),
         "projection_mode": args.projection_mode or cfg["adapter"].get("projection_mode", "soft"),
         "time_scaling": cfg["adapter"].get("time_scaling", "none"),
-        "eigh_device": cfg["training"].get("eigh_device", "cpu"),
+        "eigh_device": args.eigh_device or cfg["training"].get("eigh_device", "cpu"),
+        "erank_device": args.eigh_device or cfg["training"].get("erank_device", cfg["training"].get("eigh_device", "cpu")),
+        "log_interval_steps": (
+            args.log_interval_steps
+            if args.log_interval_steps is not None
+            else cfg["training"].get("log_interval_steps", 10)
+        ),
         "max_new_tokens": cfg["training"].get("max_new_tokens", 32),
         "eval_mode": eval_mode,
         "seed": seed,
@@ -476,6 +530,16 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--max-steps", type=int, default=None)
     parser.add_argument("--max-train-samples", type=int, default=None)
     parser.add_argument("--max-eval-samples", type=int, default=None)
+    parser.add_argument("--model-name", type=str, default=None, help="Override HF model id or local offline model directory")
+    parser.add_argument("--local-files-only", action="store_true", help="Strict offline mode (no HuggingFace network calls)")
+    parser.add_argument("--micro-batch-size", type=int, default=None)
+    parser.add_argument("--grad-accum-steps", type=int, default=None)
+    parser.add_argument("--eval-batch-size", type=int, default=None)
+    parser.add_argument("--num-workers", type=int, default=None)
+    parser.add_argument("--no-grad-ckpt", action="store_true", help="Disable gradient checkpointing (faster on 48-96GB GPUs)")
+    parser.add_argument("--eigh-device", type=str, default=None, help="Device for eigendecomposition & erank (e.g. cuda:0, cpu, auto)")
+    parser.add_argument("--materialize-threshold", type=int, default=None, help="Token threshold for Dual-Path Tensor Core GEMM")
+    parser.add_argument("--log-interval-steps", type=int, default=None, help="Log training progress every N optimizer steps")
     parser.add_argument("--no-resume", action="store_true")
     parser.add_argument("--synthetic", action="store_true")
     return parser.parse_args()

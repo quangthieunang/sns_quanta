@@ -22,7 +22,13 @@ if str(ROOT_DIR) not in sys.path:
 from scripts.run_llava_mcl import SyntheticLLaVAModel, _synthetic_collate
 from scripts.run_phase0_sanity import SyntheticDualEncoder, _build_synthetic_text_fn, run_phase0
 from src.core.injector import get_sns_quanta_layers, inject_adapters
-from src.data.mllm_datasets import MLLMTaskSpec, SyntheticMLLMDataset
+from src.data.mllm_datasets import (
+    MLLMInstructionDataset,
+    MLLMTaskSpec,
+    SyntheticMLLMDataset,
+    _extract_qa_pair,
+    validate_mllm_tasks,
+)
 from src.data.mtil_datasets import MTILTaskData, SyntheticMTILDataset
 from src.engine.trainer_clip import CLIPContinualTrainer
 from src.engine.trainer_llava import LLaVAContinualTrainer
@@ -326,3 +332,49 @@ def test_openai_clip_mha_injection_e2e():
         layer.prepare_for_task(None, None)
     y_after_init = m(x).detach()
     assert (y_after_init - y_before).abs().max().item() < 1e-5
+
+
+def test_mllm_extract_qa_pair_and_preflight_validation(tmp_path: Path):
+    """Verify UCIT/MLLM-DCL `text` eval schema parsing and fail-fast missing-image preflight."""
+    import json
+    import pytest
+    from PIL import Image
+
+    # 1. Verify UCIT & MLLM-DCL test JSON schema (`text` + `answer`) parses non-empty prompt
+    sample_eval = {
+        "question_id": "1",
+        "image": "ImageNet-R/test/img0.jpg",
+        "text": "What is the object in the image?\nAnswer using a single word.",
+        "answer": "Centipede",
+    }
+    prompt, answer = _extract_qa_pair(sample_eval)
+    assert "<image>" in prompt
+    assert "What is the object in the image?" in prompt
+    assert answer == "Centipede"
+
+    # 2. Create one valid task and one missing-image task
+    img_ok = tmp_path / "TaskOK" / "images" / "ok.jpg"
+    img_ok.parent.mkdir(parents=True, exist_ok=True)
+    Image.new("RGB", (16, 16), color=(10, 20, 30)).save(img_ok)
+
+    ok_json = tmp_path / "TaskOK" / "eval.json"
+    ok_json.write_text(
+        json.dumps([{"image": "TaskOK/images/ok.jpg", "text": "Q?", "answer": "A"}]),
+        encoding="utf-8",
+    )
+    missing_json = tmp_path / "TaskMissing" / "eval.json"
+    missing_json.parent.mkdir(parents=True, exist_ok=True)
+    missing_json.write_text(
+        json.dumps([{"image": "ArxivQA/images/missing.jpg", "text": "Q?", "answer": "A"}]),
+        encoding="utf-8",
+    )
+
+    ds_ok = MLLMInstructionDataset(str(ok_json), image_roots=[str(tmp_path)])
+    ds_missing = MLLMInstructionDataset(str(missing_json), image_roots=[str(tmp_path)])
+
+    # Valid task passes preflight
+    validate_mllm_tasks([MLLMTaskSpec(name="TaskOK", train_dataset=ds_ok, eval_dataset=ds_ok)])
+
+    # Missing image task fails fast before model loading / training
+    with pytest.raises(FileNotFoundError, match="ArxivQA/images/missing.jpg"):
+        validate_mllm_tasks([MLLMTaskSpec(name="ArxivQA", train_dataset=ds_ok, eval_dataset=ds_missing)])
