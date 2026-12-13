@@ -417,20 +417,23 @@ class CovarianceCollector:
             if n_valid == 0:
                 return
 
-            # Compute outer product in chunks to prevent GPU peak spikes on very long sequences
+            # Compute outer product in chunks in strict FP32 (disabling AMP autocast so
+            # `@` is never downcast to FP16, which overflows 65504 on deep CLIP ViT layers).
             chunk = self.max_tokens_per_batch_chunk
             valid_added = 0
-            for start in range(0, n_valid, chunk):
-                x_chunk = x_valid[start : start + chunk].float()
-                finite_rows = torch.isfinite(x_chunk).all(dim=-1)
-                if not finite_rows.all():
-                    x_chunk = x_chunk[finite_rows]
-                if x_chunk.shape[0] == 0:
-                    continue
-                gram_cpu = (x_chunk.transpose(0, 1) @ x_chunk).to(device="cpu", dtype=torch.float32)
-                if torch.isfinite(gram_cpu).all():
-                    self._task_accum[group].add_(gram_cpu)
-                    valid_added += int(x_chunk.shape[0])
+            amp_device = x_valid.device.type if x_valid.device.type in ("cuda", "cpu") else "cpu"
+            with torch.amp.autocast(device_type=amp_device, enabled=False):
+                for start in range(0, n_valid, chunk):
+                    x_chunk = x_valid[start : start + chunk].float()
+                    finite_rows = torch.isfinite(x_chunk).all(dim=-1)
+                    if not finite_rows.all():
+                        x_chunk = x_chunk[finite_rows]
+                    if x_chunk.shape[0] == 0:
+                        continue
+                    gram_cpu = (x_chunk.transpose(0, 1) @ x_chunk).to(device="cpu", dtype=torch.float32)
+                    if torch.isfinite(gram_cpu).all():
+                        self._task_accum[group].add_(gram_cpu)
+                        valid_added += int(x_chunk.shape[0])
             self._token_counts[group] += valid_added
 
         return hook_fn
@@ -458,10 +461,18 @@ class CovarianceCollector:
     def finalize(self) -> Dict[str, Dict[str, float]]:
         """Normalize and commit all collected task covariances into the registry."""
         stats: Dict[str, Dict[str, float]] = {}
+        missing_groups: List[str] = []
         for group, gram in self._task_accum.items():
             n_tok = self._token_counts[group]
             if n_tok > 0:
                 stats[group] = self.registry.add_task_covariance(group, gram, n_tok)
+            else:
+                missing_groups.append(group)
+        if missing_groups:
+            raise RuntimeError(
+                f"CovarianceCollector.finalize() collected 0 valid tokens for groups: {missing_groups}. "
+                "Check for FP16 overflow or detached forward hooks."
+            )
         self.registry.num_tasks_accumulated += 1
         self._task_accum.clear()
         self._token_counts.clear()

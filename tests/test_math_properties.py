@@ -412,3 +412,50 @@ def test_kaggle_notebooks_are_valid_nbformat():
             nb = nbformat.read(f, as_version=4)
         nbformat.validate(nb)
         assert len(nb.cells) >= 4
+
+
+def test_covariance_collector_resists_amp_overflow_and_fails_on_empty():
+    """
+    Regression test for deep CLIP ViT FP16 autocast Gram overflow:
+    - Large activation sums (N * x^2 > 65504) must accumulate cleanly in strict FP32
+      even when called inside an active torch.amp.autocast context.
+    - Finalizing a group that received 0 valid tokens must raise RuntimeError rather
+      than silently leaving C_cum == 0.
+    """
+    torch.manual_seed(99)
+    model = nn.Sequential(nn.Linear(64, 64))
+    layers = inject_adapters(
+        model,
+        method="sns_quanta",
+        target_modules=["0"],
+        per_dim_features=[4, 4, 2, 2],
+        r_null=16,
+    )
+    reg = SharedCovarianceRegistry(trace_normalize=True)
+    reg.register_layers(layers)
+
+    # 256 tokens with amplitude ~30 -> sum(x^2) ~ 230,400 >> FP16 max (65,504)
+    x_large = torch.randn(256, 64, dtype=torch.float32) * 30.0
+    amp_device = "cuda" if torch.cuda.is_available() else "cpu"
+    amp_dtype = torch.float16 if amp_device == "cuda" else torch.bfloat16
+    if amp_device == "cuda":
+        model = model.cuda()
+        x_large = x_large.cuda()
+
+    with CovarianceCollector(reg, layers) as collector:
+        with torch.amp.autocast(device_type=amp_device, dtype=amp_dtype):
+            _ = model(x_large)
+        stats = collector.finalize()
+
+    assert len(stats) == 1
+    group = reg.groups[0]
+    c_cum = reg.get_c_cum(group)
+    assert torch.isfinite(c_cum).all()
+    assert float(c_cum.trace().item()) == pytest.approx(64.0, rel=1e-4)
+
+    # Empty collection must raise rather than silently skip
+    reg_empty = SharedCovarianceRegistry(trace_normalize=True)
+    reg_empty.register_layers(layers)
+    with CovarianceCollector(reg_empty, layers) as collector_empty:
+        with pytest.raises(RuntimeError, match="0 valid tokens"):
+            collector_empty.finalize()

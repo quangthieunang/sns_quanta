@@ -20,15 +20,15 @@ adapter:
   method: sns_quanta           # sns_quanta | vanilla_quanta | lora
   per_dim_features: [8, 6, 4, 4]  # d = 768 -> 5,760 params/layer (0.138M total across 24 layers)
   alpha: 1.0
-  alpha_schedule: uniform      # uniform | shallow_to_deep
-  r_null: 192                  # Null-space spectral rank (ablation: 64, 128, 192, 256, 384)
-  damping_lambda: 0.75         # Spectral damping lambda (ablation: 0.01..5.0)
-  anchor_mu: 0.02              # Tensor-Anchor regularization mu (protects Zero-Shot Transfer from Task 1)
+  alpha_schedule: shallow_to_deep  # uniform | shallow_to_deep (protects shallow general features)
+  r_null: 384                  # Null-space spectral rank (covers ~89-100% energy across CLIP ViT-B/16 layers)
+  damping_lambda: 0.15         # Tighter spectral damping lambda (reduces backward forgetting)
+  anchor_mu: 0.05              # Tensor-Anchor regularization mu (protects Zero-Shot Transfer from Task 1)
   quanta_dropout: 0.0
   projection_mode: soft        # soft | hard | none
   trace_normalize: true        # Scale-invariant trace normalization
   time_scaling: none           # none | linear | sqrt (Risk 3 mitigation for long chains)
-  pretrained_prior_beta: 0.0   # Optional Task-1 W0^T W0 prior (Risk 2 mitigation)
+  pretrained_prior_beta: 0.3   # Task-1 W0^T W0 prior protecting pretrained principal subspace W_p
   share_qkv_covariance: true   # Shares C_cum & U_r across q_proj/v_proj (halves RAM & VRAM)
   fp32_master: true            # Exact CPU FP32 master weights (zero BF16/FP16 drift)
   materialize_threshold: 2048  # Dual-path auto-dispatch threshold

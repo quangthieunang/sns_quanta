@@ -391,13 +391,15 @@ class SNSQuanTALinear(nn.Linear):
         return loss
 
     def _project_input(self, x: torch.Tensor) -> torch.Tensor:
-        """Apply Soft Input Null-Space Projector P_{t-1} x in O(d_in * r) in FP32 for FP16 safety."""
+        """Apply Soft Input Null-Space Projector P_{t-1} x in O(d_in * r) in strict FP32."""
         if self.U_r is None or self.d_r is None:
             return x
-        x_f32 = x.float()
-        U_r = self.U_r if self.U_r.dtype == torch.float32 else self.U_r.float()
-        d_r = self.d_r if self.d_r.dtype == torch.float32 else self.d_r.float()
-        proj = x_f32 - (((x_f32 @ U_r) * d_r) @ U_r.transpose(0, 1))
+        amp_device = x.device.type if x.device.type in ("cuda", "cpu") else "cpu"
+        with torch.amp.autocast(device_type=amp_device, enabled=False):
+            x_f32 = x.float()
+            U_r = self.U_r if self.U_r.dtype == torch.float32 else self.U_r.float()
+            d_r = self.d_r if self.d_r.dtype == torch.float32 else self.d_r.float()
+            proj = x_f32 - (((x_f32 @ U_r) * d_r) @ U_r.transpose(0, 1))
         return proj.to(dtype=x.dtype)
 
     def _apply_quanta_branch(self, x_proj: torch.Tensor) -> torch.Tensor:
@@ -412,24 +414,27 @@ class SNSQuanTALinear(nn.Linear):
         target_dtype = x_proj.dtype
         tensors_f32 = self._ordered_gate_tensors(use_anchor=False, dtype=torch.float32)
 
+        amp_device = x_proj.device.type if x_proj.device.type in ("cuda", "cpu") else "cpu"
         if self.materialize_threshold > 0 and num_tokens >= self.materialize_threshold:
-            # Dual-Path Auto-Dispatch: materialize 6-gate T_full in FP32 (prevents FP16 overflow),
+            # Dual-Path Auto-Dispatch: materialize 6-gate T_full in strict FP32 (prevents FP16 overflow),
             # then dispatch single Tensor Core GEMM in activation dtype.
-            T_full = self.einsum_engine.materialize_matrix(tensors_f32, use_opt_einsum=self.use_opt_einsum)
+            with torch.amp.autocast(device_type=amp_device, enabled=False):
+                T_full = self.einsum_engine.materialize_matrix(tensors_f32, use_opt_einsum=self.use_opt_einsum)
             T_slice = T_full[: self.out_features, : self.in_features].to(dtype=target_dtype)
             delta_y = F.linear(x_2d, T_slice)
             return delta_y.reshape(*orig_shape[:-1], self.out_features)
 
-        x_f32 = x_2d.float()
-        if self.in_features < self.total_features:
-            x_in = F.pad(x_f32, (0, self.total_features - self.in_features), mode="constant", value=0.0)
-        else:
-            x_in = x_f32
+        with torch.amp.autocast(device_type=amp_device, enabled=False):
+            x_f32 = x_2d.float()
+            if self.in_features < self.total_features:
+                x_in = F.pad(x_f32, (0, self.total_features - self.in_features), mode="constant", value=0.0)
+            else:
+                x_in = x_f32
 
-        x_reshaped = x_in.reshape(num_tokens, *self.per_dim_features)
-        y_reshaped = self.einsum_engine.contract_input(
-            x_reshaped, tensors_f32, use_opt_einsum=self.use_opt_einsum
-        )
+            x_reshaped = x_in.reshape(num_tokens, *self.per_dim_features)
+            y_reshaped = self.einsum_engine.contract_input(
+                x_reshaped, tensors_f32, use_opt_einsum=self.use_opt_einsum
+            )
         y_flat = y_reshaped.reshape(*orig_shape[:-1], self.total_features)
         if self.out_features < self.total_features:
             y_flat = y_flat[..., : self.out_features]

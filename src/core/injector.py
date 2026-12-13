@@ -344,10 +344,12 @@ class LoRALinear(nn.Linear):
     def _project_input(self, x: torch.Tensor) -> torch.Tensor:
         if self.U_r is None or self.d_r is None:
             return x
-        x_f32 = x.float()
-        U_r = self.U_r if self.U_r.dtype == torch.float32 else self.U_r.float()
-        d_r = self.d_r if self.d_r.dtype == torch.float32 else self.d_r.float()
-        proj = x_f32 - (((x_f32 @ U_r) * d_r) @ U_r.transpose(0, 1))
+        amp_device = x.device.type if x.device.type in ("cuda", "cpu") else "cpu"
+        with torch.amp.autocast(device_type=amp_device, enabled=False):
+            x_f32 = x.float()
+            U_r = self.U_r if self.U_r.dtype == torch.float32 else self.U_r.float()
+            d_r = self.d_r if self.d_r.dtype == torch.float32 else self.d_r.float()
+            proj = x_f32 - (((x_f32 @ U_r) * d_r) @ U_r.transpose(0, 1))
         return proj.to(dtype=x.dtype)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:

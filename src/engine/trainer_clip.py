@@ -218,10 +218,11 @@ class CLIPContinualTrainer:
             pin_memory=self.hw.device.startswith("cuda"),
         )
         with CovarianceCollector(self.registry, self.cov_layers) as collector:
+            # Run covariance collection in FP32 (no FP16 autocast) to avoid activation overflow
+            # in deep CLIP ViT layers (layers 9-11) on T4/P100.
             for images, _ in loader:
                 images = images.to(self.hw.torch_device, non_blocking=True)
-                with get_amp_context(self.hw):
-                    _ = self._encode_images(images)
+                _ = self._encode_images(images)
             cov_stats = collector.finalize()
         return cov_stats
 
