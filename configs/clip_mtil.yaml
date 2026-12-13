@@ -50,11 +50,11 @@ data:
   kaggle_input_map: {}
 
 training:
-  epochs_per_task: 5           # Standard MTIL uses 5-10 epochs; 5 fits comfortably in one Kaggle session
-  batch_size: 64
+  epochs_per_task: 10          # Matched to KeepLoRA / KeepLoRA++ (up to 10 epochs/task on MTIL)
+  batch_size: 64               # Matched to KeepLoRA / KeepLoRA++ (batch_size=64)
   eval_batch_size: 128
   num_workers: 2
-  lr: 5.0e-4                   # Range 5e-4 - 1e-3
+  lr: 1.0e-3                   # Matched to KeepLoRA / KeepLoRA++ (lr=1e-3, AdamW)
   weight_decay: 0.0            # MUST be 0.0 for QuanTA (Tensor-Anchor pulls T -> S, not T -> 0)
   warmup_ratio: 0.05
   max_grad_norm: 1.0
