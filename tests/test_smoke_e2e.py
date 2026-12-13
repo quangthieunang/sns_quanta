@@ -457,6 +457,7 @@ def test_keeplora_and_null_space_lora_math_and_e2e(tmp_path: Path):
             lora_alpha=8.0,
             share_qkv_covariance=True,
         )
+        model.to(hw.device)
         run_dir = tmp_path / f"clip_{method_name}"
         trainer = CLIPContinualTrainer(
             model=model,
