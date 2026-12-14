@@ -14,16 +14,18 @@ model:
   prefix_filter: vision_model  # vision_model (HF CLIP) or visual (open_clip); keeps Text Encoder 100% frozen
   target_modules:
     - q_proj
+    - k_proj
     - v_proj
+    - out_proj
 
 adapter:
   method: sns_quanta           # sns_quanta | vanilla_quanta | lora
-  per_dim_features: [8, 6, 4, 4]  # d = 768 -> 5,760 params/layer (0.138M total across 24 layers)
+  per_dim_features: [8, 6, 4, 4]  # d = 768 -> 5,760 params/layer (0.276M across 48 attn layers; 3.5x smaller than KeepLoRA 0.98M)
   alpha: 1.0
   alpha_schedule: shallow_to_deep  # uniform | shallow_to_deep (protects shallow general features)
   r_null: 384                  # Null-space spectral rank (covers ~89-100% energy across CLIP ViT-B/16 layers)
   damping_lambda: 0.15         # Tighter spectral damping lambda (reduces backward forgetting)
-  anchor_mu: 0.05              # Tensor-Anchor regularization mu (protects Zero-Shot Transfer from Task 1)
+  anchor_mu: 0.02              # Balanced Tensor-Anchor mu (keeps plasticity high while prior_beta protects Task-1 Transfer)
   quanta_dropout: 0.0
   projection_mode: soft        # soft | hard | none
   trace_normalize: true        # Scale-invariant trace normalization
@@ -63,4 +65,5 @@ training:
   eigh_device: auto            # auto | cpu | cuda:0
   auto_resume: true            # Anti-12h Kaggle timeout auto-resume
   keep_per_task_checkpoints: false
-  max_steps_per_task: null
+  min_steps_per_task: 500      # Prevents underfitting on small datasets (Flowers: 80->500 steps, DTD: 150->500 steps)
+  max_steps_per_task: 2500     # Caps giant datasets (Food/MNIST) to prevent over-forgetting & fit 11 tasks in ~3h on T4

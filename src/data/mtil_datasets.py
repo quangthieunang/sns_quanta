@@ -53,17 +53,76 @@ MTIL_ORDER_II: List[str] = [
 ]
 
 MTIL_TEMPLATES: Dict[str, List[str]] = {
-    "Aircraft": ["a photo of a {}, a type of aircraft."],
-    "Caltech101": ["a photo of a {}."],
-    "CIFAR100": ["a photo of a {}."],
-    "DTD": ["a photo of a {} texture."],
-    "EuroSAT": ["a centered satellite photo of {}."],
-    "Flowers": ["a photo of a {}, a type of flower."],
-    "Food": ["a photo of {}, a type of food."],
-    "MNIST": ["a photo of the number: \"{}\"."],
-    "OxfordPet": ["a photo of a {}, a type of pet."],
-    "StanfordCars": ["a photo of a {}."],
-    "SUN397": ["a photo of a {}."],
+    "Aircraft": [
+        "a photo of a {}, a type of aircraft.",
+        "a photo of the {}, a type of aircraft.",
+    ],
+    "Caltech101": [
+        "a photo of a {}.",
+        "a painting of a {}.",
+        "a plastic {}.",
+        "a sculpture of a {}.",
+        "a sketch of a {}.",
+        "a tattoo of a {}.",
+        "a toy {}.",
+        "a rendition of a {}.",
+        "a photo of the {}.",
+    ],
+    "CIFAR100": [
+        "a photo of a {}.",
+        "a blurry photo of a {}.",
+        "a black and white photo of a {}.",
+        "a low contrast photo of a {}.",
+        "a high contrast photo of a {}.",
+        "a bad photo of a {}.",
+        "a good photo of a {}.",
+        "a photo of a small {}.",
+        "a photo of a big {}.",
+        "a photo of the {}.",
+    ],
+    "DTD": [
+        "a photo of a {} texture.",
+        "a photo of a {} pattern.",
+        "a photo of a {} thing.",
+        "a photo of a {} object.",
+        "a photo of the {} texture.",
+        "a photo of the {} pattern.",
+    ],
+    "EuroSAT": [
+        "a centered satellite photo of {}.",
+        "a centered satellite photo of a {}.",
+        "a centered satellite photo of the {}.",
+    ],
+    "Flowers": [
+        "a photo of a {}, a type of flower.",
+        "a photo of the {}, a type of flower.",
+    ],
+    "Food": [
+        "a photo of {}, a type of food.",
+        "a photo of a {}, a type of food.",
+    ],
+    "MNIST": [
+        "a photo of the number: \"{}\".",
+        "a handwritten digit \"{}\".",
+    ],
+    "OxfordPet": [
+        "a photo of a {}, a type of pet.",
+        "a photo of the {}, a type of pet.",
+    ],
+    "StanfordCars": [
+        "a photo of a {}.",
+        "a photo of the {}.",
+        "a photo of my {}.",
+        "i love my {}!",
+        "a photo of my dirty {}.",
+        "a photo of my clean {}.",
+        "a photo of my new {}.",
+        "a photo of my old {}.",
+    ],
+    "SUN397": [
+        "a photo of a {}.",
+        "a photo of the {}.",
+    ],
 }
 
 # Official 0-indexed Oxford 102 Flowers class names matching torchvision.datasets.Flowers102
@@ -303,6 +362,11 @@ class MTILTaskData:
     def build_prompts(self) -> List[str]:
         template = self.templates[0] if self.templates else "a photo of a {}."
         return [template.format(c.replace("_", " ")) for c in self.class_names]
+
+    def build_prompt_sets(self) -> List[List[str]]:
+        """Return per-template prompt lists `[num_templates][num_classes]` for CLIP ensembling."""
+        tmpls = self.templates if self.templates else ["a photo of a {}."]
+        return [[t.format(c.replace("_", " ")) for c in self.class_names] for t in tmpls]
 
 
 def resolve_dataset_root(

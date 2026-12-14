@@ -172,7 +172,8 @@ def main(args: argparse.Namespace) -> Dict[str, Any]:
         "eigh_device": eigh_dev,
         "seed": seed,
         "keep_per_task_checkpoints": cfg["training"].get("keep_per_task_checkpoints", False),
-        "max_steps_per_task": args.max_steps or cfg["training"].get("max_steps_per_task"),
+        "min_steps_per_task": None if args.synthetic else cfg["training"].get("min_steps_per_task"),
+        "max_steps_per_task": args.max_steps or (None if args.synthetic else cfg["training"].get("max_steps_per_task")),
     }
 
     trainer = CLIPContinualTrainer(

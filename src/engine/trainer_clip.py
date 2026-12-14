@@ -99,6 +99,7 @@ class CLIPContinualTrainer:
         self.cov_max_samples = int(config.get("cov_max_samples", 2048))
         self.seed = int(config.get("seed", 42))
         self.eigh_device = str(config.get("eigh_device", hw.recommended_eigh_device))
+        self.min_steps_per_task = config.get("min_steps_per_task", None)
         self.max_steps_per_task = config.get("max_steps_per_task", None)
 
         # Build shared covariance registry for SNS-QuanTA, Null-Space LoRA, and KeepLoRA
@@ -154,16 +155,28 @@ class CLIPContinualTrainer:
         if self._custom_text_encoder_fn is not None:
             feats = self._custom_text_encoder_fn(task, self.hw.torch_device)
         elif hasattr(self.model, "get_text_features") and self.processor is not None:
-            prompts = task.build_prompts()
-            inputs = self.processor(text=prompts, return_tensors="pt", padding=True, truncation=True)
-            inputs = {k: v.to(self.hw.torch_device) for k, v in inputs.items()}
-            with get_amp_context(self.hw):
-                feats = _unwrap_feature_tensor(self.model.get_text_features(**inputs))
+            prompt_sets = task.build_prompt_sets() if hasattr(task, "build_prompt_sets") else [task.build_prompts()]
+            accum: Optional[torch.Tensor] = None
+            for prompts in prompt_sets:
+                inputs = self.processor(text=prompts, return_tensors="pt", padding=True, truncation=True)
+                inputs = {k: v.to(self.hw.torch_device) for k, v in inputs.items()}
+                with get_amp_context(self.hw):
+                    f_t = _unwrap_feature_tensor(self.model.get_text_features(**inputs))
+                f_t = F.normalize(f_t.float(), dim=-1)
+                accum = f_t if accum is None else (accum + f_t)
+            assert accum is not None
+            feats = accum / float(len(prompt_sets))
         elif hasattr(self.model, "encode_text") and self.processor is not None:
-            prompts = task.build_prompts()
-            tokens = self.processor(prompts).to(self.hw.torch_device)
-            with get_amp_context(self.hw):
-                feats = _unwrap_feature_tensor(self.model.encode_text(tokens))
+            prompt_sets = task.build_prompt_sets() if hasattr(task, "build_prompt_sets") else [task.build_prompts()]
+            accum = None
+            for prompts in prompt_sets:
+                tokens = self.processor(prompts).to(self.hw.torch_device)
+                with get_amp_context(self.hw):
+                    f_t = _unwrap_feature_tensor(self.model.encode_text(tokens))
+                f_t = F.normalize(f_t.float(), dim=-1)
+                accum = f_t if accum is None else (accum + f_t)
+            assert accum is not None
+            feats = accum / float(len(prompt_sets))
         else:
             raise RuntimeError(
                 "No text encoder available. Pass a HuggingFace CLIPProcessor or custom `text_encoder_fn`."
@@ -284,9 +297,13 @@ class CLIPContinualTrainer:
             drop_last=False,
         )
 
-        total_steps = len(loader) * self.epochs_per_task
+        steps_per_epoch = max(1, len(loader))
+        total_steps = steps_per_epoch * self.epochs_per_task
+        if self.min_steps_per_task is not None:
+            total_steps = max(total_steps, int(self.min_steps_per_task))
         if self.max_steps_per_task is not None:
             total_steps = min(total_steps, int(self.max_steps_per_task))
+        num_epochs_needed = max(1, math.ceil(total_steps / float(steps_per_epoch)))
         warmup_steps = max(1, int(total_steps * self.warmup_ratio)) if total_steps > 1 else 0
 
         def lr_lambda(step: int) -> float:
@@ -304,9 +321,9 @@ class CLIPContinualTrainer:
         running_anchor = 0.0
         steps_done = 0
 
-        for _epoch in range(self.epochs_per_task):
+        for _epoch in range(num_epochs_needed):
             for images, labels in loader:
-                if self.max_steps_per_task is not None and steps_done >= int(self.max_steps_per_task):
+                if steps_done >= total_steps:
                     break
                 images = images.to(self.hw.torch_device, non_blocking=True)
                 labels = labels.to(self.hw.torch_device, non_blocking=True)
@@ -350,7 +367,7 @@ class CLIPContinualTrainer:
                 running_anchor += float(anchor_loss.item())
                 steps_done += 1
 
-            if self.max_steps_per_task is not None and steps_done >= int(self.max_steps_per_task):
+            if steps_done >= total_steps:
                 break
 
         return {
