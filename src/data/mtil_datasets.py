@@ -96,12 +96,16 @@ FLOWERS102_CLASSES: List[str] = [
     "trumpet creeper", "blackberry lily",
 ]
 
-# Reliable Hugging Face mirrors for MTIL datasets whose torchvision URLs are broken/flaky/huge
+# Reliable Hugging Face mirrors for MTIL datasets whose torchvision/Oxford VGG URLs are broken/flaky/huge
 HF_MTIL_MIRRORS: Dict[str, str] = {
     "StanfordCars": "tanganke/stanford_cars",
     "SUN397": "tanganke/sun397",
     "Caltech101": "dpdl-benchmark/caltech101",
     "EuroSAT": "tanganke/eurosat",
+    "Flowers": "dpdl-benchmark/oxford_flowers102",
+    "Aircraft": "dpdl-benchmark/fgvc_aircraft",
+    "DTD": "tanganke/dtd",
+    "OxfordPet": "dpdl-benchmark/oxford_iiit_pet",
 }
 
 # Common Kaggle dataset slugs for auto-discovery under /kaggle/input/
@@ -381,7 +385,12 @@ def _load_from_hf_mirror(
     hf_cache = str(cache_dir / "hf_cache")
     tr_hf = load_dataset(repo_id, split="train", cache_dir=hf_cache)
     te_hf = load_dataset(repo_id, split="test", cache_dir=hf_cache)
-    classes = list(tr_hf.features["label"].names)
+    label_feat = tr_hf.features.get("label")
+    raw_names = list(label_feat.names) if (label_feat is not None and hasattr(label_feat, "names") and label_feat.names) else []
+    if task_name == "Flowers" and (len(raw_names) != len(FLOWERS102_CLASSES) or all(str(n).isdigit() for n in raw_names)):
+        classes = list(FLOWERS102_CLASSES)
+    else:
+        classes = raw_names
     return MTILTaskData(
         name=task_name,
         train_dataset=HFImageClassificationDataset(tr_hf, transform=train_transform),
@@ -442,21 +451,39 @@ def load_single_mtil_task(
     root_str = str(root)
 
     if task_name == "Aircraft":
-        train_ds = datasets.FGVCAircraft(root=root_str, split="trainval", download=allow_dl, transform=train_tf)
-        test_ds = datasets.FGVCAircraft(root=root_str, split="test", download=allow_dl, transform=eval_tf)
-        classes = list(train_ds.classes)
+        try:
+            train_ds = datasets.FGVCAircraft(root=root_str, split="trainval", download=allow_dl, transform=train_tf)
+            test_ds = datasets.FGVCAircraft(root=root_str, split="test", download=allow_dl, transform=eval_tf)
+            classes = list(train_ds.classes)
+        except Exception:
+            if not allow_dl:
+                raise
+            hf_task = _load_from_hf_mirror(task_name, root, train_tf, eval_tf)
+            return _maybe_cap_task(hf_task, max_train_samples, max_test_samples, seed)
     elif task_name == "CIFAR100":
         train_ds = datasets.CIFAR100(root=root_str, train=True, download=allow_dl, transform=train_tf)
         test_ds = datasets.CIFAR100(root=root_str, train=False, download=allow_dl, transform=eval_tf)
         classes = list(train_ds.classes)
     elif task_name == "DTD":
-        train_ds = datasets.DTD(root=root_str, split="train", download=allow_dl, transform=train_tf)
-        test_ds = datasets.DTD(root=root_str, split="test", download=allow_dl, transform=eval_tf)
-        classes = list(train_ds.classes)
+        try:
+            train_ds = datasets.DTD(root=root_str, split="train", download=allow_dl, transform=train_tf)
+            test_ds = datasets.DTD(root=root_str, split="test", download=allow_dl, transform=eval_tf)
+            classes = list(train_ds.classes)
+        except Exception:
+            if not allow_dl:
+                raise
+            hf_task = _load_from_hf_mirror(task_name, root, train_tf, eval_tf)
+            return _maybe_cap_task(hf_task, max_train_samples, max_test_samples, seed)
     elif task_name == "Flowers":
-        train_ds = datasets.Flowers102(root=root_str, split="train", download=allow_dl, transform=train_tf)
-        test_ds = datasets.Flowers102(root=root_str, split="test", download=allow_dl, transform=eval_tf)
-        classes = list(FLOWERS102_CLASSES)
+        try:
+            train_ds = datasets.Flowers102(root=root_str, split="train", download=allow_dl, transform=train_tf)
+            test_ds = datasets.Flowers102(root=root_str, split="test", download=allow_dl, transform=eval_tf)
+            classes = list(FLOWERS102_CLASSES)
+        except Exception:
+            if not allow_dl:
+                raise
+            hf_task = _load_from_hf_mirror(task_name, root, train_tf, eval_tf)
+            return _maybe_cap_task(hf_task, max_train_samples, max_test_samples, seed)
     elif task_name == "Food":
         train_ds = datasets.Food101(root=root_str, split="train", download=allow_dl, transform=train_tf)
         test_ds = datasets.Food101(root=root_str, split="test", download=allow_dl, transform=eval_tf)
@@ -466,9 +493,15 @@ def load_single_mtil_task(
         test_ds = datasets.MNIST(root=root_str, train=False, download=allow_dl, transform=eval_tf)
         classes = [str(i) for i in range(10)]
     elif task_name == "OxfordPet":
-        train_ds = datasets.OxfordIIITPet(root=root_str, split="trainval", download=allow_dl, transform=train_tf)
-        test_ds = datasets.OxfordIIITPet(root=root_str, split="test", download=allow_dl, transform=eval_tf)
-        classes = list(train_ds.classes)
+        try:
+            train_ds = datasets.OxfordIIITPet(root=root_str, split="trainval", download=allow_dl, transform=train_tf)
+            test_ds = datasets.OxfordIIITPet(root=root_str, split="test", download=allow_dl, transform=eval_tf)
+            classes = list(train_ds.classes)
+        except Exception:
+            if not allow_dl:
+                raise
+            hf_task = _load_from_hf_mirror(task_name, root, train_tf, eval_tf)
+            return _maybe_cap_task(hf_task, max_train_samples, max_test_samples, seed)
     elif task_name == "StanfordCars":
         # torchvision's StanfordCars download URL is permanently dead; use local torchvision files if
         # already present, otherwise fall back cleanly to the Hugging Face mirror (tanganke/stanford_cars).
