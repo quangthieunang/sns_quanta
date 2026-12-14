@@ -11,27 +11,42 @@ model:
   model_name: openai/clip-vit-base-patch16
   open_clip_model: ViT-B-16
   open_clip_pretrained: openai
-  prefix_filter: vision_model  # vision_model (HF CLIP) or visual (open_clip); keeps Text Encoder 100% frozen
+  prefix_filter: vision_model  # vision_model (HF CLIP) or visual (open_clip)
   target_modules:
     - q_proj
     - k_proj
     - v_proj
     - out_proj
+  # Phase 2 Dual-Encoder adaptation: lightweight Text Encoder adapters (0.092M params -> 0.368M total, 2.7x smaller than KeepLoRA 0.98M)
+  adapt_text_encoder: true
+  text_prefix_filter: text_model
+  text_target_modules:
+    - q_proj
+    - v_proj
 
 adapter:
   method: sns_quanta           # sns_quanta | vanilla_quanta | lora
-  per_dim_features: [8, 6, 4, 4]  # d = 768 -> 5,760 params/layer (0.276M across 48 attn layers; 3.5x smaller than KeepLoRA 0.98M)
-  alpha: 1.0
-  alpha_schedule: shallow_to_deep  # uniform | shallow_to_deep (protects shallow general features)
-  r_null: 384                  # Null-space spectral rank (covers ~89-100% energy across CLIP ViT-B/16 layers)
-  damping_lambda: 0.15         # Tighter spectral damping lambda (reduces backward forgetting)
-  anchor_mu: 0.02              # Balanced Tensor-Anchor mu (keeps plasticity high while prior_beta protects Task-1 Transfer)
+  per_dim_features: [8, 6, 4, 4]  # Vision d=768 -> 5,760 params/layer (0.276M across 48 vision attn layers)
+  text_per_dim_features: [8, 4, 4, 4]  # Text d=512 -> 3,840 params/layer (0.092M across 24 text q/v layers)
+  init_mode: orthogonal        # Unitary/Orthogonal Quantum Gates (||S||_2 = 1.0, dynamical isometry)
+  alpha: 0.5                   # Vision base scale (paired with orthogonal gates -> ||alpha*S||_2 = 0.5)
+  text_alpha: 0.25             # Gentle Text Encoder scale to align class prompts without distorting unseen vocab
+  alpha_schedule: shallow_to_deep  # KeepLoRA++-style depth scaling
+  alpha_min_ratio: 0.2         # Optimal gamma=0.2 (shallowest layer gets 20% of deepest layer update)
+  r_null: 768                  # Full-Spectrum Dual-Subspace Constrained Tikhonov on CLIP d=768 (0% truncation cliff)
+  text_r_null: 512             # Full-Spectrum Dual-Subspace Constrained Tikhonov on Text d=512
+  damping_lambda: 0.05         # Tight residual Tikhonov damping inside W_p^perp
+  tail_floor_damping: true     # Smooth isotropic tail floor whenever r_null < d_in (crucial for LLaVA d=4096)
+  pretrained_energy_vision: 0.85  # Exact SVD W_p hard-invariance on Vision (matches KeepLoRA eps_w=0.85 from Task 1)
+  pretrained_energy_text: 0.20    # Exact SVD W_p hard-invariance on Text (matches KeepLoRA eps_w=0.20 from Task 1)
+  merge_denoising_energy: 0.95    # Post-task Spectral Denoising (strips 5% SGD noise tail, preserves high-rank signal)
+  anchor_mu: 0.02              # Balanced Tensor-Anchor regularization
   quanta_dropout: 0.0
   projection_mode: soft        # soft | hard | none
   trace_normalize: true        # Scale-invariant trace normalization
-  time_scaling: none           # none | linear | sqrt (Risk 3 mitigation for long chains)
-  pretrained_prior_beta: 0.3   # Task-1 W0^T W0 prior protecting pretrained principal subspace W_p
-  share_qkv_covariance: true   # Shares C_cum & U_r across q_proj/v_proj (halves RAM & VRAM)
+  time_scaling: none           # none | linear | sqrt
+  pretrained_prior_beta: 0.0   # Superseded by exact Dual-Subspace W_p (pretrained_energy_vision/text)
+  share_qkv_covariance: true   # Shares C_cum across q_proj/k_proj/v_proj (cuts covariance RAM 3x)
   fp32_master: true            # Exact CPU FP32 master weights (zero BF16/FP16 drift)
   materialize_threshold: 2048  # Dual-path auto-dispatch threshold
   use_opt_einsum: true

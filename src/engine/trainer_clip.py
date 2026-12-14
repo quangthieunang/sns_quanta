@@ -106,6 +106,10 @@ class CLIPContinualTrainer:
         self.sns_layers = get_sns_quanta_layers(self.model)
         self.cov_layers = get_covariance_layers(self.model)
         self.adapter_layers = get_adapter_layers(self.model)
+        self.has_text_adapters: bool = any(
+            ("text_model" in name.lower()) or ("transformer" in name.lower() and "visual" not in name.lower())
+            for name in self.adapter_layers
+        )
 
         if self.method in ("sns_quanta", "null_space_lora", "keeplora") and self.cov_layers:
             proj_mode = "hard" if self.method == "keeplora" else str(config.get("projection_mode", "soft"))
@@ -114,14 +118,26 @@ class CLIPContinualTrainer:
                 trace_normalize=bool(config.get("trace_normalize", True)),
                 projection_mode=proj_mode,
                 time_scaling=str(config.get("time_scaling", "none")),
+                tail_floor_damping=bool(config.get("tail_floor_damping", False)),
             )
             self.registry.register_layers(self.cov_layers)
-            default_prior = 0.5 if self.method == "keeplora" else 0.0
-            prior_beta = float(config.get("pretrained_prior_beta", default_prior))
-            if self.method == "keeplora" and prior_beta <= 0.0:
-                prior_beta = 0.5
-            if prior_beta > 0.0:
-                self.registry.init_pretrained_prior(self.cov_layers, beta=prior_beta)
+
+            eps_w_vis = float(config.get("pretrained_energy_vision", 0.0))
+            eps_w_txt = float(config.get("pretrained_energy_text", 0.0))
+            if eps_w_vis > 0.0 or eps_w_txt > 0.0:
+                self.registry.init_pretrained_subspaces(
+                    self.cov_layers,
+                    energy_ratio_vision=eps_w_vis,
+                    energy_ratio_text=eps_w_txt,
+                    svd_device=self.eigh_device,
+                )
+            else:
+                default_prior = 0.5 if self.method == "keeplora" else 0.0
+                prior_beta = float(config.get("pretrained_prior_beta", default_prior))
+                if self.method == "keeplora" and prior_beta <= 0.0:
+                    prior_beta = 0.5
+                if prior_beta > 0.0:
+                    self.registry.init_pretrained_prior(self.cov_layers, beta=prior_beta)
         else:
             self.registry = None
 
@@ -186,6 +202,24 @@ class CLIPContinualTrainer:
         self._text_feature_cache[task.name] = feats.cpu()
         return feats
 
+    def _tokenize_train_prompts(self, task: MTILTaskData) -> Tuple[str, Any]:
+        """Pre-tokenize canonical class prompts once per task for trainable Text Encoder steps."""
+        prompts = task.build_prompts()
+        if hasattr(self.model, "get_text_features") and self.processor is not None:
+            inputs = self.processor(text=prompts, return_tensors="pt", padding=True, truncation=True)
+            return "hf", {k: v.to(self.hw.torch_device) for k, v in inputs.items()}
+        if hasattr(self.model, "encode_text") and self.processor is not None:
+            return "open_clip", self.processor(prompts).to(self.hw.torch_device)
+        raise RuntimeError("Trainable text adapters require a CLIPProcessor / tokenizer.")
+
+    def _encode_text_trainable(self, text_backend: str, tokenized: Any) -> torch.Tensor:
+        """Compute normalized class text features WITH autograd enabled (for Dual-Encoder CL)."""
+        if text_backend == "hf":
+            feats = _unwrap_feature_tensor(self.model.get_text_features(**tokenized))
+        else:
+            feats = _unwrap_feature_tensor(self.model.encode_text(tokenized))
+        return F.normalize(feats.float(), dim=-1)
+
     @torch.no_grad()
     def evaluate_task(self, task: MTILTaskData) -> float:
         """Evaluate zero-shot / continual top-1 classification accuracy (%) on a single task."""
@@ -233,19 +267,36 @@ class CLIPContinualTrainer:
         with CovarianceCollector(self.registry, self.cov_layers) as collector:
             # Run covariance collection in FP32 (no FP16 autocast) to avoid activation overflow
             # in deep CLIP ViT layers (layers 9-11) on T4/P100.
+            collector.set_current_mask(None)
             for images, _ in loader:
                 images = images.to(self.hw.torch_device, non_blocking=True)
                 _ = self._encode_images(images)
+
+            # When Text Encoder adapters are active, collect PAD-free FP32 text covariance too
+            if self.has_text_adapters and self.processor is not None:
+                prompt_sets = task.build_prompt_sets() if hasattr(task, "build_prompt_sets") else [task.build_prompts()]
+                for prompts in prompt_sets:
+                    if hasattr(self.model, "get_text_features"):
+                        inputs = self.processor(text=prompts, return_tensors="pt", padding=True, truncation=True)
+                        inputs = {k: v.to(self.hw.torch_device) for k, v in inputs.items()}
+                        collector.set_current_mask(inputs.get("attention_mask"))
+                        _ = self.model.get_text_features(**inputs)
+                    elif hasattr(self.model, "encode_text"):
+                        tokens = self.processor(prompts).to(self.hw.torch_device)
+                        collector.set_current_mask(tokens != 0)
+                        _ = self.model.encode_text(tokens)
+                collector.set_current_mask(None)
+
             cov_stats = collector.finalize()
         return cov_stats
 
     def _prepare_all_layers(self, task_idx: int) -> Tuple[Dict[str, Any], Dict[str, Any]]:
-        """Step A: Compute spectral projectors (t >= 2, or t >= 1 with prior) and prepare adapter layers."""
-        projectors_by_group: Dict[str, Any] = {}
+        """Step A: Compute per-layer Dual-Subspace spectral projectors and prepare adapter layers."""
+        projectors_by_layer: Dict[str, Any] = {}
         spectrum_diag: Dict[str, Any] = {}
 
         if self.registry is not None and self.cov_layers:
-            projectors_by_group, spectrum_diag = self.registry.compute_all_projectors(
+            projectors_by_layer, spectrum_diag = self.registry.compute_all_layer_projectors(
                 self.cov_layers,
                 task_idx=task_idx + 1,  # 1-indexed
                 eigh_device=self.eigh_device,
@@ -253,31 +304,37 @@ class CLIPContinualTrainer:
 
         for name, layer in self.adapter_layers.items():
             if self.registry is not None and name in self.cov_layers:
-                group = self.registry.get_group_for_layer(name, layer)
-                U_r, d_r = projectors_by_group.get(group, (None, None))
-                layer.prepare_for_task(U_r_cpu=U_r, d_r_cpu=d_r)
+                U_r, d_r, d_tail = projectors_by_layer.get(name, (None, None, 0.0))
+                layer.prepare_for_task(U_r_cpu=U_r, d_r_cpu=d_r, d_tail=d_tail)
             else:
                 layer.prepare_for_task(None, None)
 
-        return projectors_by_group, spectrum_diag
+        return projectors_by_layer, spectrum_diag
 
-    def _merge_all_layers(self, projectors_by_group: Dict[str, Any]) -> float:
-        """Step C: Losslessly merge all layers into FP32 CPU master & compute mean Effective Rank."""
+    def _merge_all_layers(self, projectors_by_layer: Dict[str, Any]) -> float:
+        """Step C: Merge all layers into FP32 CPU master & compute mean Effective Rank."""
         eranks: List[float] = []
         for name, layer in self.adapter_layers.items():
             if self.registry is not None and name in self.cov_layers:
-                group = self.registry.get_group_for_layer(name, layer)
-                U_r, d_r = projectors_by_group.get(group, (None, None))
-                delta_w = layer.merge_after_task(U_r_cpu=U_r, d_r_cpu=d_r)
+                U_r, d_r, d_tail = projectors_by_layer.get(name, (None, None, 0.0))
+                delta_w = layer.merge_after_task(U_r_cpu=U_r, d_r_cpu=d_r, d_tail=d_tail)
             else:
                 delta_w = layer.merge_after_task(None, None)
             eranks.append(compute_effective_rank(delta_w))
+        if self.has_text_adapters:
+            self._text_feature_cache.clear()
         return float(np.mean(eranks)) if eranks else 0.0
 
     def _train_single_task(self, task: MTILTaskData) -> Dict[str, float]:
         """Step B: Train adapter parameters on a single task with AMP + Tensor-Anchor loss."""
         self.model.train()
-        text_feats = self._get_text_features(task)
+        train_text_live = self.has_text_adapters and self._custom_text_encoder_fn is None and self.processor is not None
+        if train_text_live:
+            text_backend, tokenized_train = self._tokenize_train_prompts(task)
+            cached_text_feats: Optional[torch.Tensor] = None
+        else:
+            text_backend, tokenized_train = "", None
+            cached_text_feats = self._get_text_features(task)
         logit_scale = self._get_logit_scale()
 
         trainable_params = [p for p in self.model.parameters() if p.requires_grad]
@@ -333,6 +390,12 @@ class CLIPContinualTrainer:
 
                 with get_amp_context(self.hw):
                     img_feats = self._encode_images(images)
+                    text_feats = (
+                        self._encode_text_trainable(text_backend, tokenized_train)
+                        if train_text_live
+                        else cached_text_feats
+                    )
+                    assert text_feats is not None
                     logits = logit_scale * (img_feats @ text_feats.T)
                     task_loss = F.cross_entropy(logits, labels)
                     anchor_loss = compute_total_tensor_anchor_loss(self.model, self.mu)
@@ -393,6 +456,7 @@ class CLIPContinualTrainer:
                 start_task_idx = resumed["last_completed_task_idx"] + 1
                 acc_matrix = resumed["acc_matrix"]
                 task_logs = resumed["task_logs"]
+                self._text_feature_cache.clear()
                 self.logger.info(
                     f"[Auto-Resume] Restored checkpoint after Task {start_task_idx}/{T} "
                     f"({task_names[start_task_idx - 1]}). Resuming from Task {start_task_idx + 1}."

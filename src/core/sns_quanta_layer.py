@@ -97,10 +97,14 @@ class SNSQuanTALinear(nn.Linear):
         fp32_master: bool = True,
         materialize_threshold: int = 2048,
         use_opt_einsum: bool = True,
+        init_mode: str = "kaiming",
+        merge_denoising_energy: float = 1.0,
         device=None,
         dtype=None,
     ):
         super().__init__(in_features, out_features, bias=bias, device=device, dtype=dtype)
+        if init_mode not in ("kaiming", "orthogonal"):
+            raise ValueError(f"Unsupported init_mode={init_mode!r}. Expected 'kaiming' or 'orthogonal'.")
 
         if per_dim_features is None:
             per_dim_features = auto_factorize_dim(max(in_features, out_features), num_dims=4)
@@ -120,6 +124,9 @@ class SNSQuanTALinear(nn.Linear):
         self.fp32_master: bool = bool(fp32_master)
         self.materialize_threshold: int = int(materialize_threshold)
         self.use_opt_einsum: bool = bool(use_opt_einsum)
+        self.init_mode: str = str(init_mode)
+        self.merge_denoising_energy: float = float(merge_denoising_energy)
+        self.d_tail: float = 0.0
 
         self.quanta_dropout = nn.Dropout(p=quanta_dropout) if quanta_dropout > 0.0 else nn.Identity()
 
@@ -174,6 +181,8 @@ class SNSQuanTALinear(nn.Linear):
         fp32_master: bool = True,
         materialize_threshold: int = 2048,
         use_opt_einsum: bool = True,
+        init_mode: str = "kaiming",
+        merge_denoising_energy: float = 1.0,
     ) -> "SNSQuanTALinear":
         """Wrap an existing `nn.Linear` without altering its weights or device/dtype."""
         layer = cls(
@@ -189,6 +198,8 @@ class SNSQuanTALinear(nn.Linear):
             fp32_master=fp32_master,
             materialize_threshold=materialize_threshold,
             use_opt_einsum=use_opt_einsum,
+            init_mode=init_mode,
+            merge_denoising_energy=merge_denoising_energy,
             device=linear.weight.device,
             dtype=linear.weight.dtype,
         )
@@ -206,15 +217,24 @@ class SNSQuanTALinear(nn.Linear):
 
     @torch.no_grad()
     def _init_quanta_tensors_and_anchors(self) -> None:
-        """Initialize {T^(a)} with Kaiming uniform (matched to quanta.py) and copy to {S^(a)}."""
+        """
+        Initialize {T^(a)} and copy to frozen anchors {S^(a)}:
+        - `orthogonal`: Exact Unitary/Orthogonal Quantum Gates (||S^(a)||_2 = 1, ||S||_2 = 1,
+          dynamical isometry eliminating 6-gate perturbation blowup).
+        - `kaiming`: Kaiming uniform (original QuanTA baseline).
+        """
         for key in self._gate_keys:
             param = self.quanta_weights[key]
             s0, s1, s2, s3 = param.shape
-            nn.init.kaiming_uniform_(
-                param.view(s0 * s1, s2 * s3),
-                a=math.sqrt(5),
-                nonlinearity="linear",
-            )
+            mat_view = param.view(s0 * s1, s2 * s3)
+            if self.init_mode == "orthogonal":
+                nn.init.orthogonal_(mat_view)
+            else:
+                nn.init.kaiming_uniform_(
+                    mat_view,
+                    a=math.sqrt(5),
+                    nonlinearity="linear",
+                )
             anchor = getattr(self, f"anchor_{key}")
             anchor.copy_(param.detach())
 
@@ -246,24 +266,52 @@ class SNSQuanTALinear(nn.Linear):
         mat: torch.Tensor,
         U_r: Optional[torch.Tensor],
         d_r: Optional[torch.Tensor],
+        d_tail: float = 0.0,
     ) -> torch.Tensor:
-        """Compute `mat @ P` where `P = I - U_r diag(d_r) U_r^T` in O(d_out * d_in * r)."""
+        """
+        Compute `mat @ P` in O(d_out * d_in * r) where:
+            P = (1 - d_tail) * I - U_r diag(d_r - d_tail) U_r^T.
+        Reduces to `I - U_r diag(d_r) U_r^T` when d_tail == 0.0.
+        """
         if U_r is None or d_r is None:
-            return mat
+            return mat * (1.0 - d_tail) if d_tail > 0.0 else mat
+        if d_tail > 0.0:
+            proj_part = ((mat @ U_r) * (d_r - d_tail)) @ U_r.transpose(0, 1)
+            return mat * (1.0 - d_tail) - proj_part
         proj_part = ((mat @ U_r) * d_r) @ U_r.transpose(0, 1)
         return mat - proj_part
+
+    @staticmethod
+    def _spectral_denoise_delta_w(delta_w: torch.Tensor, energy_ratio: float) -> torch.Tensor:
+        """
+        Post-task Spectral Denoising on CPU FP32:
+        Retains top singular components covering `energy_ratio` of ||delta_W||_F^2,
+        removing the bottom minibatch SGD noise tail while preserving exact W_p orthogonality.
+        """
+        if energy_ratio <= 0.0 or energy_ratio >= 1.0:
+            return delta_w
+        U, s, Vh = torch.linalg.svd(delta_w, full_matrices=False)
+        energies = s.pow(2)
+        total_e = float(energies.sum().item())
+        if total_e <= 1e-12:
+            return delta_w
+        cum = torch.cumsum(energies, dim=0) / total_e
+        k = int((cum < energy_ratio).sum().item()) + 1
+        k = max(1, min(k, int(s.numel())))
+        return (U[:, :k] * s[:k]) @ Vh[:k, :]
 
     @torch.no_grad()
     def prepare_for_task(
         self,
         U_r_cpu: Optional[torch.Tensor] = None,
         d_r_cpu: Optional[torch.Tensor] = None,
+        d_tail: float = 0.0,
     ) -> None:
         """
         Prepare layer for training Task t:
         1. Re-initialize {T^(a)} and copy frozen anchors {S^(a)} = {T^(a)}.
         2. Pre-merge -alpha * S_t * P_{t-1} into base weight W'_{t-1}.
-        3. Upload lightweight (U_r, d_r) buffers to GPU in `self.weight.dtype`.
+        3. Upload lightweight (U_r, d_r) buffers and d_tail scalar to GPU.
         """
         if not self.is_merged:
             raise RuntimeError(
@@ -274,6 +322,7 @@ class SNSQuanTALinear(nn.Linear):
         self._init_quanta_tensors_and_anchors()
         device = self.weight.device
         w_dtype = self.weight.dtype
+        self.d_tail = float(d_tail)
 
         if U_r_cpu is not None and d_r_cpu is not None:
             U_r_f32 = U_r_cpu.to(device="cpu", dtype=torch.float32)
@@ -289,7 +338,7 @@ class SNSQuanTALinear(nn.Linear):
             self.d_r = None
 
         S_full_cpu = self.materialize_operator_fp32_cpu(use_anchor=True)
-        S_proj_cpu = self._apply_right_projector(S_full_cpu, U_r_f32, d_r_f32)
+        S_proj_cpu = self._apply_right_projector(S_full_cpu, U_r_f32, d_r_f32, d_tail=self.d_tail)
 
         if self.fp32_master:
             W_prime_cpu = self._w_master_cpu - self.alpha * S_proj_cpu
@@ -308,6 +357,7 @@ class SNSQuanTALinear(nn.Linear):
         self,
         U_r_cpu: Optional[torch.Tensor] = None,
         d_r_cpu: Optional[torch.Tensor] = None,
+        d_tail: Optional[float] = None,
     ) -> torch.Tensor:
         """
         Compute exact effective task update Delta_W_t = alpha * (T_theta - S) * P_{t-1}
@@ -326,17 +376,20 @@ class SNSQuanTALinear(nn.Linear):
         else:
             U_r_f32, d_r_f32 = None, None
 
-        return self.alpha * self._apply_right_projector(delta_T, U_r_f32, d_r_f32)
+        eff_d_tail = self.d_tail if d_tail is None else float(d_tail)
+        return self.alpha * self._apply_right_projector(delta_T, U_r_f32, d_r_f32, d_tail=eff_d_tail)
 
     @torch.no_grad()
     def merge_after_task(
         self,
         U_r_cpu: Optional[torch.Tensor] = None,
         d_r_cpu: Optional[torch.Tensor] = None,
+        d_tail: Optional[float] = None,
     ) -> torch.Tensor:
         """
-        Losslessly merge trained task update into FP32 CPU master weight, update GPU weight,
-        clear projector buffers, and switch to pure nn.Linear mode (0% inference overhead).
+        Losslessly merge trained task update (with optional Post-Task Spectral Denoising)
+        into FP32 CPU master weight, update GPU weight, clear projector buffers,
+        and switch to pure nn.Linear mode (0% inference overhead).
 
         Returns:
             delta_W (torch.Tensor): The exact merged weight delta `(out_features, in_features)` on CPU FP32.
@@ -344,12 +397,17 @@ class SNSQuanTALinear(nn.Linear):
         if self.is_merged:
             return torch.zeros(self.out_features, self.in_features, dtype=torch.float32)
 
-        delta_W = self.get_effective_delta_w(U_r_cpu=U_r_cpu, d_r_cpu=d_r_cpu)
+        eff_d_tail = self.d_tail if d_tail is None else float(d_tail)
+        delta_W = self.get_effective_delta_w(U_r_cpu=U_r_cpu, d_r_cpu=d_r_cpu, d_tail=eff_d_tail)
         if not torch.isfinite(delta_W).all():
             bad = int((~torch.isfinite(delta_W)).sum().item())
             raise RuntimeError(
                 f"Non-finite delta_W detected during merge_after_task() ({bad}/{delta_W.numel()} non-finite entries)."
             )
+
+        if 0.0 < self.merge_denoising_energy < 1.0:
+            delta_W = self._spectral_denoise_delta_w(delta_W, self.merge_denoising_energy)
+
         device = self.weight.device
         w_dtype = self.weight.dtype
 
@@ -369,12 +427,13 @@ class SNSQuanTALinear(nn.Linear):
                 if d_r_cpu is not None
                 else (self.d_r.detach().to(device="cpu", dtype=torch.float32) if self.d_r is not None else None)
             )
-            T_proj = self.alpha * self._apply_right_projector(T_full, U_r_f32, d_r_f32)
+            T_proj = self.alpha * self._apply_right_projector(T_full, U_r_f32, d_r_f32, d_tail=eff_d_tail)
             self.weight.data.add_(T_proj.to(device=device, dtype=w_dtype))
             self._w_master_cpu = self.weight.detach().to(device="cpu", dtype=torch.float32).clone()
 
         self.U_r = None
         self.d_r = None
+        self.d_tail = 0.0
         self.is_merged = True
         return delta_W
 
@@ -393,13 +452,16 @@ class SNSQuanTALinear(nn.Linear):
     def _project_input(self, x: torch.Tensor) -> torch.Tensor:
         """Apply Soft Input Null-Space Projector P_{t-1} x in O(d_in * r) in strict FP32."""
         if self.U_r is None or self.d_r is None:
-            return x
+            return x * (1.0 - self.d_tail) if self.d_tail > 0.0 else x
         amp_device = x.device.type if x.device.type in ("cuda", "cpu") else "cpu"
         with torch.amp.autocast(device_type=amp_device, enabled=False):
             x_f32 = x.float()
             U_r = self.U_r if self.U_r.dtype == torch.float32 else self.U_r.float()
             d_r = self.d_r if self.d_r.dtype == torch.float32 else self.d_r.float()
-            proj = x_f32 - (((x_f32 @ U_r) * d_r) @ U_r.transpose(0, 1))
+            if self.d_tail > 0.0:
+                proj = x_f32 * (1.0 - self.d_tail) - (((x_f32 @ U_r) * (d_r - self.d_tail)) @ U_r.transpose(0, 1))
+            else:
+                proj = x_f32 - (((x_f32 @ U_r) * d_r) @ U_r.transpose(0, 1))
         return proj.to(dtype=x.dtype)
 
     def _apply_quanta_branch(self, x_proj: torch.Tensor) -> torch.Tensor:

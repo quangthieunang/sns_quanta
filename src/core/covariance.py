@@ -88,6 +88,7 @@ class SharedCovarianceRegistry:
         trace_normalize: bool = True,
         projection_mode: str = "soft",
         time_scaling: str = "none",
+        tail_floor_damping: bool = False,
     ):
         if projection_mode not in ("soft", "hard", "none"):
             raise ValueError(f"Unsupported projection_mode={projection_mode!r}")
@@ -98,10 +99,15 @@ class SharedCovarianceRegistry:
         self.trace_normalize: bool = bool(trace_normalize)
         self.projection_mode: str = projection_mode
         self.time_scaling: str = time_scaling
+        self.tail_floor_damping: bool = bool(tail_floor_damping)
 
         self._group_dims: Dict[str, int] = {}
         self._c_cum: Dict[str, torch.Tensor] = {}
         self._group_layers: Dict[str, List[str]] = {}
+        # Per-layer pretrained principal subspaces W_p (d_in, p) & orthogonal complement Q_perp (d_in, d_in - p)
+        self._pretrained_w_p: Dict[str, torch.Tensor] = {}
+        self._pretrained_q_perp: Dict[str, torch.Tensor] = {}
+        self._pretrained_energy_ratios: Dict[str, float] = {}
         self.num_tasks_accumulated: int = 0
 
     def register_layers(self, named_layers: Dict[str, SNSQuanTALinear]) -> None:
@@ -134,6 +140,66 @@ class SharedCovarianceRegistry:
 
     def get_c_cum(self, group: str) -> torch.Tensor:
         return self._c_cum[group]
+
+    @property
+    def has_pretrained_subspaces(self) -> bool:
+        return len(self._pretrained_w_p) > 0
+
+    @torch.no_grad()
+    def init_pretrained_subspaces(
+        self,
+        named_layers: Dict[str, SNSQuanTALinear],
+        energy_ratio_vision: float = 0.85,
+        energy_ratio_text: float = 0.20,
+        default_energy_ratio: float = 0.0,
+        svd_device: str = "cpu",
+    ) -> Dict[str, int]:
+        """
+        Extract exact per-layer pretrained principal input subspaces W_p from W_0 = U S V^T:
+            W_p = V[:, :p],  Q_perp = V[:, p:],   sum_{i=1}^p s_i^2 >= eps_w * ||W_0||_F^2.
+
+        Guarantees exact zero perturbation on pretrained general knowledge (Delta_W_t @ W_p == 0)
+        starting from Task 1, while confining past-task Tikhonov damping cleanly inside W_p^perp.
+        """
+        ranks: Dict[str, int] = {}
+        target_dev = torch.device(svd_device)
+        for lname, layer in named_layers.items():
+            lname_l = lname.lower()
+            if "text_model" in lname_l or ("transformer" in lname_l and "visual" not in lname_l):
+                eps_w = float(energy_ratio_text)
+            elif "vision_model" in lname_l or "visual" in lname_l:
+                eps_w = float(energy_ratio_vision)
+            else:
+                eps_w = float(default_energy_ratio)
+
+            if eps_w <= 0.0:
+                continue
+            eps_w = min(eps_w, 0.99)
+
+            w0 = layer._w_master_cpu.to(device="cpu", dtype=torch.float32)
+            d_in = w0.shape[1]
+            try:
+                _, s, Vh = torch.linalg.svd(w0.to(device=target_dev), full_matrices=True)
+                s = s.to(device="cpu")
+                Vh = Vh.to(device="cpu")
+            except RuntimeError:
+                _, s, Vh = torch.linalg.svd(w0, full_matrices=True)
+
+            energies = s.pow(2)
+            total_e = float(energies.sum().item())
+            if total_e <= 1e-12:
+                continue
+            cum = torch.cumsum(energies, dim=0) / total_e
+            p = int((cum < eps_w).sum().item()) + 1
+            # Always keep at least max(8, d_in // 16) residual dimensions open for plasticity
+            max_p = max(1, d_in - max(8, d_in // 16))
+            p = max(1, min(p, max_p))
+
+            self._pretrained_w_p[lname] = Vh[:p, :].T.contiguous()
+            self._pretrained_q_perp[lname] = Vh[p:, :].T.contiguous()
+            self._pretrained_energy_ratios[lname] = eps_w
+            ranks[lname] = p
+        return ranks
 
     @torch.no_grad()
     def init_pretrained_prior(
@@ -275,12 +341,19 @@ class SharedCovarianceRegistry:
 
         top_energy = float(sigma_r.sum().item())
         energy_ratio = top_energy / max(total_energy, 1e-12)
+        d_tail = 0.0
+        if self.tail_floor_damping and self.projection_mode == "soft" and r < d_in and lambda_eff > 0.0:
+            tail_energy = max(0.0, total_energy - top_energy)
+            sigma_tail = tail_energy / float(d_in - r)
+            d_tail = float(sigma_tail / (sigma_tail + lambda_eff))
+
         diagnostics = {
             "active": True,
             "r": r,
             "lambda_eff": lambda_eff,
             "trace": total_energy,
             "top_energy_ratio": energy_ratio,
+            "d_tail": d_tail,
             "sigma_max": float(sigma_r[0].item()),
             "sigma_min_r": float(sigma_r[-1].item()),
             "d_max": float(d_r[0].item()),
@@ -288,6 +361,164 @@ class SharedCovarianceRegistry:
             "eigenvalues_top16": [float(v) for v in sigma_r[: min(16, r)].tolist()],
         }
         return U_r, d_r, diagnostics
+
+    @torch.no_grad()
+    def compute_layer_projector(
+        self,
+        layer_name: str,
+        group: str,
+        r_null: int,
+        damping_lambda: float,
+        task_idx: int = 2,
+        eigh_device: str = "cpu",
+    ) -> Tuple[Optional[torch.Tensor], Optional[torch.Tensor], float, Dict[str, Any]]:
+        """
+        Compute the exact Dual-Subspace Constrained Tikhonov Projector for `layer_name`:
+            P_uni = P_W * lambda * (P_W C_cum P_W + lambda I)^{-1} * P_W
+        where P_W = I - W_p W_p^T enforces exact zero perturbation on pretrained W_p
+        from Task 1 onward, and residual directions in W_p^perp are attenuated smoothly
+        via full-spectrum (or tail-floor) Tikhonov damping.
+
+        Falls back seamlessly to standard `compute_projector(group)` when no W_p is registered.
+        """
+        if self.projection_mode == "none" or r_null <= 0:
+            return None, None, 0.0, {"active": False}
+
+        w_p = self._pretrained_w_p.get(layer_name)
+        q_perp = self._pretrained_q_perp.get(layer_name)
+        if w_p is None or q_perp is None:
+            U_r, d_r, diag = self.compute_projector(
+                group=group,
+                r_null=r_null,
+                damping_lambda=damping_lambda,
+                task_idx=task_idx,
+                eigh_device=eigh_device,
+            )
+            return U_r, d_r, float(diag.get("d_tail", 0.0)), diag
+
+        p = w_p.shape[1]
+        d_res = q_perp.shape[1]
+        c_mat = self._c_cum[group]
+        if not torch.isfinite(c_mat).all():
+            raise RuntimeError(f"Non-finite cumulative covariance C_cum detected for group {group!r}.")
+        trace_val = float(torch.trace(c_mat).item())
+
+        # Task 1 (no past-task covariance yet): project out exact pretrained W_p only
+        if (not math.isfinite(trace_val)) or trace_val <= 1e-12 or d_res == 0:
+            d_wp = torch.ones(p, dtype=torch.float32)
+            return w_p, d_wp, 0.0, {
+                "active": True,
+                "mode": "dual_subspace_task1",
+                "p_pretrained": p,
+                "r": p,
+                "d_tail": 0.0,
+                "top_energy_ratio": 1.0,
+                "trace": trace_val,
+            }
+
+        # Project C_cum strictly into W_p^perp via Q_perp^T C Q_perp (exact orthogonality, no zero-mode mixing)
+        c_sym = 0.5 * (c_mat + c_mat.T)
+        c_small = q_perp.T @ (c_sym @ q_perp)
+        c_small = 0.5 * (c_small + c_small.T)
+
+        target_dev = torch.device(eigh_device)
+        try:
+            evals, evecs_small = torch.linalg.eigh(c_small.to(device=target_dev, dtype=torch.float32))
+            evals = evals.to(device="cpu")
+            evecs_small = evecs_small.to(device="cpu")
+            if not (torch.isfinite(evals).all() and torch.isfinite(evecs_small).all()):
+                raise RuntimeError("Non-finite eigh output on target device; retrying on CPU.")
+        except RuntimeError:
+            evals, evecs_small = torch.linalg.eigh(c_small)
+
+        evals_clamped = evals.clamp_min(0.0)
+        res_total_energy = float(evals_clamped.sum().item())
+
+        # Full-spectrum if r_null >= d_in (or >= d_res); otherwise top-r_res + optional tail floor
+        r_res = min(int(r_null), d_res)
+        sigma_res = evals_clamped[-r_res:].flip(0).contiguous()
+        Z_res = evecs_small[:, -r_res:].flip(1).contiguous()
+        V_res = (q_perp @ Z_res).contiguous()
+
+        lambda_eff = self.effective_damping(damping_lambda, task_idx=task_idx)
+        if self.projection_mode == "soft":
+            if lambda_eff <= 0.0:
+                d_res_vec = torch.ones_like(sigma_res)
+            else:
+                d_res_vec = sigma_res / (sigma_res + lambda_eff)
+        else:  # hard
+            d_res_vec = torch.ones_like(sigma_res)
+
+        top_res_energy = float(sigma_res.sum().item())
+        d_tail = 0.0
+        if self.tail_floor_damping and self.projection_mode == "soft" and r_res < d_res and lambda_eff > 0.0:
+            tail_e = max(0.0, res_total_energy - top_res_energy)
+            sigma_tail = tail_e / float(d_res - r_res)
+            d_tail = float(sigma_tail / (sigma_tail + lambda_eff))
+
+        # Combine mutually orthogonal bases: U_uni = [W_p, V_res], d_uni = [1_p, d_res]
+        U_uni = torch.cat([w_p, V_res], dim=1).contiguous()
+        d_uni = torch.cat([torch.ones(p, dtype=torch.float32), d_res_vec], dim=0).contiguous()
+
+        res_energy_ratio = top_res_energy / max(res_total_energy, 1e-12)
+        diagnostics = {
+            "active": True,
+            "mode": "dual_subspace_tikhonov",
+            "p_pretrained": p,
+            "r_res": r_res,
+            "r": p + r_res,
+            "lambda_eff": lambda_eff,
+            "trace": res_total_energy,
+            "top_energy_ratio": res_energy_ratio,
+            "d_tail": d_tail,
+            "sigma_max": float(sigma_res[0].item()) if r_res > 0 else 0.0,
+            "sigma_min_r": float(sigma_res[-1].item()) if r_res > 0 else 0.0,
+            "d_max": float(d_res_vec[0].item()) if r_res > 0 else 1.0,
+            "d_min": float(d_res_vec[-1].item()) if r_res > 0 else 1.0,
+        }
+        return U_uni, d_uni, d_tail, diagnostics
+
+    @torch.no_grad()
+    def compute_all_layer_projectors(
+        self,
+        named_layers: Dict[str, SNSQuanTALinear],
+        task_idx: int,
+        eigh_device: str = "cpu",
+    ) -> Tuple[Dict[str, Tuple[Optional[torch.Tensor], Optional[torch.Tensor], float]], Dict[str, Any]]:
+        """
+        Compute per-layer projectors `(U_r_cpu, d_r_cpu, d_tail)`.
+        Shares group eigendecomposition automatically for layers without per-layer W_p.
+        """
+        projectors: Dict[str, Tuple[Optional[torch.Tensor], Optional[torch.Tensor], float]] = {}
+        diagnostics: Dict[str, Any] = {}
+        group_cache: Dict[str, Tuple[Optional[torch.Tensor], Optional[torch.Tensor], float, Dict[str, Any]]] = {}
+
+        for lname, layer in named_layers.items():
+            group = self.get_group_for_layer(lname, layer)
+            if lname in self._pretrained_w_p:
+                U_r, d_r, d_tail, diag = self.compute_layer_projector(
+                    layer_name=lname,
+                    group=group,
+                    r_null=layer.r_null,
+                    damping_lambda=layer.damping_lambda,
+                    task_idx=task_idx,
+                    eigh_device=eigh_device,
+                )
+            else:
+                if group not in group_cache:
+                    U_g, d_g, diag_g = self.compute_projector(
+                        group=group,
+                        r_null=layer.r_null,
+                        damping_lambda=layer.damping_lambda,
+                        task_idx=task_idx,
+                        eigh_device=eigh_device,
+                    )
+                    group_cache[group] = (U_g, d_g, float(diag_g.get("d_tail", 0.0)), diag_g)
+                U_r, d_r, d_tail, diag = group_cache[group]
+            projectors[lname] = (U_r, d_r, d_tail)
+            diagnostics[lname] = diag
+
+        return projectors, diagnostics
 
     @torch.no_grad()
     def compute_all_projectors(
@@ -326,10 +557,14 @@ class SharedCovarianceRegistry:
             "trace_normalize": self.trace_normalize,
             "projection_mode": self.projection_mode,
             "time_scaling": self.time_scaling,
+            "tail_floor_damping": self.tail_floor_damping,
             "num_tasks_accumulated": self.num_tasks_accumulated,
             "group_dims": dict(self._group_dims),
             "group_layers": {k: list(v) for k, v in self._group_layers.items()},
             "c_cum": {k: v.clone() for k, v in self._c_cum.items()},
+            "pretrained_w_p": {k: v.clone() for k, v in self._pretrained_w_p.items()},
+            "pretrained_q_perp": {k: v.clone() for k, v in self._pretrained_q_perp.items()},
+            "pretrained_energy_ratios": dict(self._pretrained_energy_ratios),
         }
 
     def load_state_dict(self, state: Dict[str, Any]) -> None:
@@ -337,6 +572,7 @@ class SharedCovarianceRegistry:
         self.trace_normalize = bool(state["trace_normalize"])
         self.projection_mode = str(state["projection_mode"])
         self.time_scaling = str(state["time_scaling"])
+        self.tail_floor_damping = bool(state.get("tail_floor_damping", False))
         self.num_tasks_accumulated = int(state["num_tasks_accumulated"])
         self._group_dims = dict(state["group_dims"])
         self._group_layers = {k: list(v) for k, v in state["group_layers"].items()}
@@ -344,6 +580,15 @@ class SharedCovarianceRegistry:
             k: v.to(device="cpu", dtype=torch.float32).clone()
             for k, v in state["c_cum"].items()
         }
+        self._pretrained_w_p = {
+            k: v.to(device="cpu", dtype=torch.float32).clone()
+            for k, v in state.get("pretrained_w_p", {}).items()
+        }
+        self._pretrained_q_perp = {
+            k: v.to(device="cpu", dtype=torch.float32).clone()
+            for k, v in state.get("pretrained_q_perp", {}).items()
+        }
+        self._pretrained_energy_ratios = dict(state.get("pretrained_energy_ratios", {}))
 
 
 class CovarianceCollector:

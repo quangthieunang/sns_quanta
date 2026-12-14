@@ -189,6 +189,7 @@ class LoRALinear(nn.Linear):
         self.damping_lambda: float = float(damping_lambda)
         self.shared_input_group: Optional[str] = shared_input_group
         self.fp32_master: bool = bool(fp32_master)
+        self.d_tail: float = 0.0
         self.lora_dropout = nn.Dropout(p=lora_dropout) if lora_dropout > 0.0 else nn.Identity()
 
         self._w_master_cpu: torch.Tensor = (
@@ -257,16 +258,20 @@ class LoRALinear(nn.Linear):
         mat: torch.Tensor,
         U_r: Optional[torch.Tensor],
         d_r: Optional[torch.Tensor],
+        d_tail: float = 0.0,
     ) -> torch.Tensor:
         if U_r is None or d_r is None:
-            return mat
+            return mat * (1.0 - d_tail) if d_tail > 0.0 else mat
+        if d_tail > 0.0:
+            return mat * (1.0 - d_tail) - (((mat @ U_r) * (d_r - d_tail)) @ U_r.transpose(0, 1))
         return mat - (((mat @ U_r) * d_r) @ U_r.transpose(0, 1))
 
     @torch.no_grad()
-    def prepare_for_task(self, U_r_cpu=None, d_r_cpu=None) -> None:
+    def prepare_for_task(self, U_r_cpu=None, d_r_cpu=None, d_tail: float = 0.0) -> None:
         self._reset_lora()
         device = self.weight.device
         w_dtype = self.weight.dtype
+        self.d_tail = float(d_tail)
 
         if self.lora_mode == "null_space" and U_r_cpu is not None and d_r_cpu is not None:
             U_r_f32 = U_r_cpu.to(device="cpu", dtype=torch.float32)
@@ -306,7 +311,7 @@ class LoRALinear(nn.Linear):
         self.is_merged = False
 
     @torch.no_grad()
-    def get_effective_delta_w(self, U_r_cpu=None, d_r_cpu=None) -> torch.Tensor:
+    def get_effective_delta_w(self, U_r_cpu=None, d_r_cpu=None, d_tail: Optional[float] = None) -> torch.Tensor:
         a = self.lora_A.detach().to(device="cpu", dtype=torch.float32)
         b = self.lora_B.detach().to(device="cpu", dtype=torch.float32)
         delta_raw = self.scaling * (b @ a)
@@ -319,14 +324,15 @@ class LoRALinear(nn.Linear):
                 d_r_f32 = d_r_cpu.to(device="cpu", dtype=torch.float32)
             else:
                 U_r_f32, d_r_f32 = None, None
-            return self._apply_right_projector(delta_raw, U_r_f32, d_r_f32)
+            eff_d_tail = self.d_tail if d_tail is None else float(d_tail)
+            return self._apply_right_projector(delta_raw, U_r_f32, d_r_f32, d_tail=eff_d_tail)
         return delta_raw
 
     @torch.no_grad()
-    def merge_after_task(self, U_r_cpu=None, d_r_cpu=None) -> torch.Tensor:
+    def merge_after_task(self, U_r_cpu=None, d_r_cpu=None, d_tail: Optional[float] = None) -> torch.Tensor:
         if self.is_merged:
             return torch.zeros(self.out_features, self.in_features, dtype=torch.float32)
-        delta_w = self.get_effective_delta_w(U_r_cpu=U_r_cpu, d_r_cpu=d_r_cpu)
+        delta_w = self.get_effective_delta_w(U_r_cpu=U_r_cpu, d_r_cpu=d_r_cpu, d_tail=d_tail)
         if not torch.isfinite(delta_w).all():
             bad = int((~torch.isfinite(delta_w)).sum().item())
             raise RuntimeError(f"Non-finite delta_w in LoRALinear.merge_after_task() ({bad} entries).")
@@ -338,18 +344,22 @@ class LoRALinear(nn.Linear):
             self._w_master_cpu = self.weight.detach().to(device="cpu", dtype=torch.float32).clone()
         self.U_r = None
         self.d_r = None
+        self.d_tail = 0.0
         self.is_merged = True
         return delta_w
 
     def _project_input(self, x: torch.Tensor) -> torch.Tensor:
         if self.U_r is None or self.d_r is None:
-            return x
+            return x * (1.0 - self.d_tail) if self.d_tail > 0.0 else x
         amp_device = x.device.type if x.device.type in ("cuda", "cpu") else "cpu"
         with torch.amp.autocast(device_type=amp_device, enabled=False):
             x_f32 = x.float()
             U_r = self.U_r if self.U_r.dtype == torch.float32 else self.U_r.float()
             d_r = self.d_r if self.d_r.dtype == torch.float32 else self.d_r.float()
-            proj = x_f32 - (((x_f32 @ U_r) * d_r) @ U_r.transpose(0, 1))
+            if self.d_tail > 0.0:
+                proj = x_f32 * (1.0 - self.d_tail) - (((x_f32 @ U_r) * (d_r - self.d_tail)) @ U_r.transpose(0, 1))
+            else:
+                proj = x_f32 - (((x_f32 @ U_r) * d_r) @ U_r.transpose(0, 1))
         return proj.to(dtype=x.dtype)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -435,9 +445,12 @@ def inject_adapters(
     per_dim_features: Optional[Sequence[int]] = None,
     alpha: float = 1.0,
     alpha_schedule: str = "uniform",
+    alpha_min_ratio: float = 0.5,
     r_null: int = 192,
     damping_lambda: float = 0.75,
     quanta_dropout: float = 0.0,
+    init_mode: str = "kaiming",
+    merge_denoising_energy: float = 1.0,
     lora_r: int = 8,
     lora_alpha: float = 16.0,
     lora_dropout: float = 0.0,
@@ -446,6 +459,7 @@ def inject_adapters(
     materialize_threshold: int = 2048,
     use_opt_einsum: bool = True,
     decompose_openai_mha: bool = True,
+    freeze_base: bool = True,
 ) -> Dict[str, Union[SNSQuanTALinear, LoRALinear]]:
     """
     Freeze all base weights and inject SNS-QuanTA, Vanilla QuanTA, or LoRA into target layers.
@@ -480,9 +494,10 @@ def inject_adapters(
             for pf in prefix_filter:
                 decompose_openai_clip_attention(model, prefix_filter=pf)
 
-    # Freeze all parameters in the entire model first
-    for param in model.parameters():
-        param.requires_grad = False
+    # Freeze all parameters in the entire model first (skip on secondary encoder calls)
+    if freeze_base:
+        for param in model.parameters():
+            param.requires_grad = False
 
     matched_names: List[str] = []
     for name, module in model.named_modules():
@@ -513,6 +528,7 @@ def inject_adapters(
             layer_idx=idx,
             total_layers=total_layers,
             alpha_schedule=alpha_schedule,
+            alpha_min_ratio=alpha_min_ratio,
         )
 
         if method in ("sns_quanta", "vanilla_quanta"):
@@ -534,6 +550,8 @@ def inject_adapters(
                 fp32_master=fp32_master,
                 materialize_threshold=materialize_threshold,
                 use_opt_einsum=use_opt_einsum,
+                init_mode=init_mode,
+                merge_denoising_energy=merge_denoising_energy,
             )
         else:
             lora_mode = {
@@ -552,6 +570,7 @@ def inject_adapters(
                 layer_idx=idx,
                 total_layers=total_layers,
                 alpha_schedule=alpha_schedule,
+                alpha_min_ratio=alpha_min_ratio,
             )
             new_layer = LoRALinear.from_linear(
                 old_linear,

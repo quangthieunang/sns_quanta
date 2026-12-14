@@ -127,6 +127,10 @@ def main(args: argparse.Namespace) -> Dict[str, Any]:
     anchor_mu = args.anchor_mu if args.anchor_mu is not None else cfg["adapter"]["anchor_mu"]
     lora_r = args.lora_r if args.lora_r is not None else cfg["adapter"].get("lora_r", 4)
     lora_alpha = args.lora_alpha if args.lora_alpha is not None else cfg["adapter"].get("lora_alpha", float(lora_r * 2))
+    alpha_schedule = cfg["adapter"].get("alpha_schedule", "uniform")
+    alpha_min_ratio = float(cfg["adapter"].get("alpha_min_ratio", 0.5))
+    init_mode = str(cfg["adapter"].get("init_mode", "kaiming"))
+    merge_denoising_energy = float(cfg["adapter"].get("merge_denoising_energy", 1.0))
 
     inject_adapters(
         model=model,
@@ -135,10 +139,13 @@ def main(args: argparse.Namespace) -> Dict[str, Any]:
         prefix_filter=prefix_filter,
         per_dim_features=per_dim,
         alpha=cfg["adapter"].get("alpha", 1.0),
-        alpha_schedule=cfg["adapter"].get("alpha_schedule", "uniform"),
+        alpha_schedule=alpha_schedule,
+        alpha_min_ratio=alpha_min_ratio,
         r_null=r_null,
         damping_lambda=damping_lambda,
         quanta_dropout=cfg["adapter"].get("quanta_dropout", 0.0),
+        init_mode=init_mode,
+        merge_denoising_energy=merge_denoising_energy,
         lora_r=lora_r,
         lora_alpha=lora_alpha,
         lora_dropout=cfg["adapter"].get("lora_dropout", 0.0),
@@ -146,7 +153,43 @@ def main(args: argparse.Namespace) -> Dict[str, Any]:
         fp32_master=cfg["adapter"].get("fp32_master", True),
         materialize_threshold=cfg["adapter"].get("materialize_threshold", 2048),
         use_opt_einsum=cfg["adapter"].get("use_opt_einsum", True),
+        freeze_base=True,
     )
+
+    # Optional Phase 2 Dual-Encoder adaptation: lightweight Text Encoder adapters
+    adapt_text = (not args.synthetic) and bool(cfg["model"].get("adapt_text_encoder", False))
+    if adapt_text:
+        text_prefix = cfg["model"].get(
+            "text_prefix_filter",
+            "text_model" if cfg["model"].get("backend", "huggingface").lower() == "huggingface" else "transformer",
+        )
+        text_targets = cfg["model"].get("text_target_modules", ["q_proj", "v_proj"])
+        text_per_dim = cfg["adapter"].get("text_per_dim_features", None)
+        text_alpha = float(cfg["adapter"].get("text_alpha", 0.25))
+        text_r_null = int(cfg["adapter"].get("text_r_null", 512))
+        inject_adapters(
+            model=model,
+            method=method,
+            target_modules=text_targets,
+            prefix_filter=text_prefix,
+            per_dim_features=text_per_dim,
+            alpha=text_alpha,
+            alpha_schedule=alpha_schedule,
+            alpha_min_ratio=alpha_min_ratio,
+            r_null=text_r_null,
+            damping_lambda=damping_lambda,
+            quanta_dropout=cfg["adapter"].get("quanta_dropout", 0.0),
+            init_mode=init_mode,
+            merge_denoising_energy=merge_denoising_energy,
+            lora_r=lora_r,
+            lora_alpha=lora_alpha,
+            lora_dropout=cfg["adapter"].get("lora_dropout", 0.0),
+            share_qkv_covariance=cfg["adapter"].get("share_qkv_covariance", True),
+            fp32_master=cfg["adapter"].get("fp32_master", True),
+            materialize_threshold=cfg["adapter"].get("materialize_threshold", 2048),
+            use_opt_einsum=cfg["adapter"].get("use_opt_einsum", True),
+            freeze_base=False,
+        )
 
     eigh_dev = cfg["training"].get("eigh_device", "auto")
     if eigh_dev == "auto":
@@ -168,6 +211,9 @@ def main(args: argparse.Namespace) -> Dict[str, Any]:
         "trace_normalize": cfg["adapter"].get("trace_normalize", True),
         "projection_mode": args.projection_mode or cfg["adapter"].get("projection_mode", "soft"),
         "time_scaling": cfg["adapter"].get("time_scaling", "none"),
+        "tail_floor_damping": cfg["adapter"].get("tail_floor_damping", False),
+        "pretrained_energy_vision": 0.0 if args.synthetic else cfg["adapter"].get("pretrained_energy_vision", 0.0),
+        "pretrained_energy_text": 0.0 if args.synthetic else cfg["adapter"].get("pretrained_energy_text", 0.0),
         "pretrained_prior_beta": cfg["adapter"].get("pretrained_prior_beta", 0.0),
         "eigh_device": eigh_dev,
         "seed": seed,

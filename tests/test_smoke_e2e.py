@@ -12,6 +12,7 @@ import argparse
 import sys
 from pathlib import Path
 
+import pytest
 import torch
 import torch.nn as nn
 
@@ -487,3 +488,168 @@ def test_keeplora_and_null_space_lora_math_and_e2e(tmp_path: Path):
         assert len(out["task_logs"]) == 2
         assert trainer.registry.num_tasks_accumulated == 2
         assert (run_dir / "checkpoints" / "cl_state_latest.pt").is_file()
+
+
+class _SyntheticTextEncoderBlock(nn.Module):
+    def __init__(self, hidden_dim: int):
+        super().__init__()
+        self.self_attn = nn.Module()
+        self.self_attn.q_proj = nn.Linear(hidden_dim, hidden_dim)
+        self.self_attn.v_proj = nn.Linear(hidden_dim, hidden_dim)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return x + 0.5 * (self.self_attn.q_proj(x) + self.self_attn.v_proj(x))
+
+
+class _SyntheticDualVisionTextCLIP(nn.Module):
+    """Minimal HuggingFace-compatible CLIP stub with both vision_model and text_model."""
+
+    def __init__(self, vis_dim: int = 64, txt_dim: int = 32, vocab_size: int = 64):
+        super().__init__()
+        self._vis = SyntheticDualEncoder(hidden_dim=vis_dim, num_layers=2, image_size=32)
+        self.text_model = nn.Module()
+        self.text_model.embed = nn.Embedding(vocab_size, txt_dim)
+        self.text_model.blocks = nn.ModuleList([_SyntheticTextEncoderBlock(txt_dim) for _ in range(2)])
+        self.text_projection = nn.Linear(txt_dim, vis_dim, bias=False)
+        self.logit_scale = nn.Parameter(torch.tensor(2.3))
+
+    def get_image_features(self, pixel_values: torch.Tensor) -> torch.Tensor:
+        return self._vis.get_image_features(pixel_values=pixel_values)
+
+    def get_text_features(self, input_ids: torch.Tensor, attention_mask: torch.Tensor) -> torch.Tensor:
+        x = self.text_model.embed(input_ids)
+        for blk in self.text_model.blocks:
+            x = blk(x)
+        mask_f = attention_mask.unsqueeze(-1).to(dtype=x.dtype)
+        pooled = (x * mask_f).sum(dim=1) / mask_f.sum(dim=1).clamp_min(1.0)
+        return self.text_projection(pooled)
+
+
+class _MockCLIPProcessor:
+    def __call__(self, text, return_tensors="pt", padding=True, truncation=True):
+        seqs = [[(abs(hash(tok)) % 60) + 1 for tok in s.split()] or [1] for s in text]
+        max_len = max(len(s) for s in seqs) + 1  # Add at least 1 PAD token to test mask exclusion
+        ids = torch.zeros((len(seqs), max_len), dtype=torch.long)
+        mask = torch.zeros((len(seqs), max_len), dtype=torch.long)
+        for i, seq in enumerate(seqs):
+            ids[i, : len(seq)] = torch.tensor(seq, dtype=torch.long)
+            mask[i, : len(seq)] = 1
+        return {"input_ids": ids, "attention_mask": mask}
+
+
+def test_dual_encoder_clip_sns_quanta_v2_e2e_and_resume(tmp_path: Path):
+    """
+    End-to-end test for SNS-QuanTA v2 (Phase 1 + Phase 2):
+    - Dual-Encoder injection (vision_model q/k/v/o + text_model q/v) with orthogonal gates & gamma=0.2
+    - Dual-Subspace Constrained Tikhonov W_p (eps_vision=0.85, eps_text=0.20) + full-spectrum + denoising
+    - Live trainable text encoder during training + PAD-masked FP32 text covariance collection
+    - Checkpoint save & auto-resume preserving W_p/Q_perp subspaces
+    """
+    hw = detect_hardware("fp32")
+    tasks = _make_two_clip_tasks(seed=42)
+    processor = _MockCLIPProcessor()
+    run_dir = tmp_path / "clip_dual_v2"
+
+    def _build_model():
+        m = _SyntheticDualVisionTextCLIP(vis_dim=64, txt_dim=32)
+        inject_adapters(
+            m,
+            method="sns_quanta",
+            target_modules=["q_proj", "k_proj", "v_proj", "out_proj"],
+            prefix_filter="vision_model",
+            per_dim_features=[4, 4, 2, 2],
+            alpha=0.5,
+            alpha_schedule="shallow_to_deep",
+            alpha_min_ratio=0.2,
+            r_null=64,
+            damping_lambda=0.05,
+            init_mode="orthogonal",
+            merge_denoising_energy=0.95,
+            freeze_base=True,
+        )
+        inject_adapters(
+            m,
+            method="sns_quanta",
+            target_modules=["q_proj", "v_proj"],
+            prefix_filter="text_model",
+            per_dim_features=[4, 2, 2, 2],
+            alpha=0.25,
+            alpha_schedule="shallow_to_deep",
+            alpha_min_ratio=0.2,
+            r_null=32,
+            damping_lambda=0.05,
+            init_mode="orthogonal",
+            merge_denoising_energy=0.95,
+            freeze_base=False,
+        )
+        return m.to(hw.device)
+
+    cfg = {
+        "method": "sns_quanta",
+        "anchor_mu": 0.02,
+        "lr": 1e-3,
+        "weight_decay": 0.0,
+        "epochs_per_task": 1,
+        "batch_size": 16,
+        "eval_batch_size": 24,
+        "num_workers": 0,
+        "cov_max_samples": 32,
+        "tail_floor_damping": True,
+        "pretrained_energy_vision": 0.85,
+        "pretrained_energy_text": 0.20,
+        "seed": 42,
+        "eigh_device": "cpu",
+    }
+
+    seed_everything(42)
+    model = _build_model()
+    trainer = CLIPContinualTrainer(
+        model=model,
+        tasks=tasks,
+        hw=hw,
+        config=cfg,
+        logger=ExperimentLogger(str(run_dir), experiment_name="dual_v2"),
+        processor=processor,
+    )
+    assert trainer.has_text_adapters is True
+    assert trainer.registry is not None and trainer.registry.has_pretrained_subspaces is True
+
+    # Snapshot initial text master weights to verify Text Encoder actually trained
+    init_txt_w = {
+        k: v._w_master_cpu.clone()
+        for k, v in get_sns_quanta_layers(model).items()
+        if "text_model" in k
+    }
+    out = trainer.run(auto_resume=False)
+    assert len(out["task_logs"]) == 2
+    assert trainer.registry.num_tasks_accumulated == 2
+
+    # Verify both vision & text covariance groups accumulated exactly 2 tasks (trace == 2 * d_in)
+    for g in trainer.registry.groups:
+        d_in = trainer.registry._group_dims[g]
+        assert float(trainer.registry.get_c_cum(g).trace().item()) == pytest.approx(2.0 * d_in, rel=1e-3)
+
+    # Verify text adapter weights updated AND stayed strictly orthogonal to their W_p!
+    changed_text = 0
+    for k, layer in get_sns_quanta_layers(model).items():
+        if "text_model" in k:
+            delta_total = layer._w_master_cpu - init_txt_w[k]
+            if delta_total.norm().item() > 1e-6:
+                changed_text += 1
+            W_p = trainer.registry._pretrained_w_p[k]
+            assert (delta_total @ W_p).abs().max().item() < 1e-4
+    assert changed_text == len(init_txt_w)
+
+    # Verify checkpoint restore recovers pretrained_w_p & skips completed tasks cleanly
+    model2 = _build_model()
+    trainer2 = CLIPContinualTrainer(
+        model=model2,
+        tasks=tasks,
+        hw=hw,
+        config=cfg,
+        logger=ExperimentLogger(str(run_dir), experiment_name="dual_v2_resume"),
+        processor=processor,
+    )
+    out2 = trainer2.run(auto_resume=True)
+    assert len(out2["task_logs"]) == 2
+    assert trainer2.registry.has_pretrained_subspaces is True

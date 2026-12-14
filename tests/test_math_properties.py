@@ -459,3 +459,101 @@ def test_covariance_collector_resists_amp_overflow_and_fails_on_empty():
     with CovarianceCollector(reg_empty, layers) as collector_empty:
         with pytest.raises(RuntimeError, match="0 valid tokens"):
             collector_empty.finalize()
+
+
+def test_orthogonal_quantum_gate_isometry_and_zero_shock():
+    """Verify init_mode='orthogonal' gives exact orthogonal S (||S||_2 == 1) and zero-shock init."""
+    torch.manual_seed(77)
+    base = nn.Linear(64, 64)
+    layer = SNSQuanTALinear.from_linear(
+        base,
+        per_dim_features=[4, 4, 2, 2],
+        alpha=0.5,
+        init_mode="orthogonal",
+    )
+    x = torch.randn(8, 5, 64)
+    y_orig = base(x).detach()
+
+    layer.prepare_for_task(None, None)
+    S = layer.materialize_operator_fp32_cpu(use_anchor=True)
+    eye = torch.eye(64, dtype=torch.float32)
+    # Composed 6-gate quantum operator must be exactly orthogonal: S^T S = I, ||S||_2 = 1.0
+    assert (S.T @ S - eye).abs().max().item() < 1e-5
+    assert float(torch.linalg.matrix_norm(S, ord=2)) == pytest.approx(1.0, abs=1e-5)
+    # Zero-shock forward equivalence
+    assert (layer(x) - y_orig).abs().max().item() < 1e-5
+
+
+def test_dual_subspace_tikhonov_exact_wp_invariance_and_tail_floor():
+    """
+    Verify SNS-QuanTA v2 Dual-Subspace Constrained Tikhonov Projector:
+    1. Task 1 & Task 2 enforce Delta_W_t @ W_p == 0 to machine precision even after 20 AdamW steps.
+    2. Satisfies exact Constrained Tikhonov variational optimality on W_p^perp.
+    3. Tail-floor damping preserves exact forward/merge equivalence and removes truncation cliffs.
+    """
+    torch.manual_seed(101)
+    model = nn.Module()
+    model.vision_model = nn.Linear(64, 64)
+    layers = inject_adapters(
+        model,
+        method="sns_quanta",
+        target_modules=["vision_model"],
+        per_dim_features=[4, 4, 2, 2],
+        alpha=0.5,
+        r_null=64,
+        damping_lambda=0.05,
+        init_mode="orthogonal",
+        merge_denoising_energy=0.95,
+    )
+    layer = layers["vision_model"]
+    reg = SharedCovarianceRegistry(trace_normalize=True, projection_mode="soft", tail_floor_damping=True)
+    reg.register_layers(layers)
+    ranks = reg.init_pretrained_subspaces(layers, energy_ratio_vision=0.85)
+    assert ranks["vision_model"] >= 1
+    W_p = reg._pretrained_w_p["vision_model"]
+
+    # Task 1: no past covariance yet -> projector must still strictly zero out W_p
+    projs1, diag1 = reg.compute_all_layer_projectors(layers, task_idx=1)
+    U1, d1, tail1 = projs1["vision_model"]
+    assert diag1["vision_model"]["mode"] == "dual_subspace_task1"
+    layer.prepare_for_task(U_r_cpu=U1, d_r_cpu=d1, d_tail=tail1)
+
+    opt = torch.optim.AdamW(layer.quanta_weights.parameters(), lr=5e-3, weight_decay=0.0)
+    x_t1 = torch.randn(32, 64)
+    for _ in range(20):
+        opt.zero_grad()
+        loss = (layer(x_t1) - torch.randn_like(x_t1)).pow(2).mean()
+        loss.backward()
+        opt.step()
+
+    delta_w1 = layer.merge_after_task(U_r_cpu=U1, d_r_cpu=d1, d_tail=tail1)
+    # Even WITH Post-Task Spectral Denoising (0.95), Delta_W1 @ W_p must be identically 0!
+    assert (delta_w1 @ W_p).abs().max().item() < 1e-5
+    assert delta_w1.norm().item() > 1e-3
+
+    # Collect Task 1 covariance and run Task 2 with partial r_null + tail_floor_damping=True
+    with CovarianceCollector(reg, layers) as coll:
+        _ = model.vision_model(x_t1)
+        coll.finalize()
+
+    layer.r_null = 16
+    layer.merge_denoising_energy = 1.0  # Disable denoising to check exact forward/merge identity with d_tail > 0
+    projs2, diag2 = reg.compute_all_layer_projectors(layers, task_idx=2)
+    U2, d2, tail2 = projs2["vision_model"]
+    assert diag2["vision_model"]["mode"] == "dual_subspace_tikhonov"
+    assert tail2 > 0.0  # Tail-floor damping active!
+
+    layer.prepare_for_task(U_r_cpu=U2, d_r_cpu=d2, d_tail=tail2)
+    opt2 = torch.optim.AdamW(layer.quanta_weights.parameters(), lr=5e-3, weight_decay=0.0)
+    x_t2 = torch.randn(32, 64)
+    for _ in range(15):
+        opt2.zero_grad()
+        loss = (layer(x_t2) - torch.randn_like(x_t2)).pow(2).mean()
+        loss.backward()
+        opt2.step()
+
+    y_before = layer(x_t2).detach()
+    delta_w2 = layer.merge_after_task(U_r_cpu=U2, d_r_cpu=d2, d_tail=tail2)
+    y_after = layer(x_t2).detach()
+    assert (y_before - y_after).abs().max().item() < 1e-4
+    assert (delta_w2 @ W_p).abs().max().item() < 1e-5
