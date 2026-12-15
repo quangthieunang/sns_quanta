@@ -653,3 +653,103 @@ def test_dual_encoder_clip_sns_quanta_v2_e2e_and_resume(tmp_path: Path):
     out2 = trainer2.run(auto_resume=True)
     assert len(out2["task_logs"]) == 2
     assert trainer2.registry.has_pretrained_subspaces is True
+
+
+def test_multi_template_text_training_and_group1_config_fixes(tmp_path: Path):
+    """Verify trainable Text Encoder samples across all prompt templates during training (matching multi-template eval)
+    and verify clip_mtil.yaml / SUN397 full-dataset Group-1 fixes."""
+    import yaml
+    from src.data.mtil_datasets import HF_MTIL_FALLBACK_MIRRORS, HF_MTIL_MIRRORS, _normalize_task_classes_and_splits
+
+    # 1. Verify multi-template sampling during training
+    seen_template_ids = set()
+
+    class _TrackingTextModel(_SyntheticDualVisionTextCLIP):
+        def get_text_features(self, input_ids: torch.Tensor, attention_mask: torch.Tensor) -> torch.Tensor:
+            # First token encodes the template index (1..4) in our mock processor
+            if self.training:
+                seen_template_ids.add(int(input_ids[0, 0].item()))
+            return super().get_text_features(input_ids=input_ids, attention_mask=attention_mask)
+
+    class _TemplateTagProcessor:
+        def __call__(self, text, return_tensors="pt", padding=True, truncation=True):
+            n = len(text)
+            # Assign distinct tag token based on template prefix
+            first_word = text[0].split()[0]
+            tag = (sum(ord(c) for c in first_word) % 30) + 1
+            ids = torch.full((n, 6), tag, dtype=torch.long)
+            ids[:, 4:] = 0
+            mask = (ids != 0).long()
+            return {"input_ids": ids, "attention_mask": mask}
+
+    hw = detect_hardware("fp32")
+    task = MTILTaskData(
+        name="MultiTpl",
+        train_dataset=SyntheticMTILDataset(num_samples=96, num_classes=4, image_size=32, seed=7),
+        test_dataset=SyntheticMTILDataset(num_samples=16, num_classes=4, image_size=32, seed=8),
+        class_names=[f"c{i}" for i in range(4)],
+        templates=[
+            "photo of a {}.",
+            "painting of a {}.",
+            "sketch of a {}.",
+            "sculpture of a {}.",
+        ],
+    )
+    model = _TrackingTextModel(vis_dim=64, txt_dim=32).to(hw.torch_device)
+    inject_adapters(
+        model,
+        method="sns_quanta",
+        target_modules=["q_proj", "k_proj", "v_proj", "out_proj"],
+        prefix_filter="vision_model",
+        per_dim_features=[4, 4, 2, 2],
+        r_null=16,
+        init_mode="orthogonal",
+        merge_denoising_energy=1.0,
+        freeze_base=True,
+    )
+    inject_adapters(
+        model,
+        method="sns_quanta",
+        target_modules=["q_proj", "k_proj", "v_proj", "out_proj"],
+        prefix_filter="text_model",
+        per_dim_features=[4, 2, 2, 2],
+        r_null=16,
+        init_mode="orthogonal",
+        merge_denoising_energy=1.0,
+        freeze_base=False,
+    )
+    trainer = CLIPContinualTrainer(
+        model=model,
+        tasks=[task],
+        hw=hw,
+        config={
+            "method": "sns_quanta",
+            "epochs_per_task": 3,
+            "batch_size": 16,
+            "eval_batch_size": 16,
+            "num_workers": 0,
+            "lr": 1e-3,
+            "seed": 42,
+            "eigh_device": "cpu",
+        },
+        logger=ExperimentLogger(str(tmp_path / "tpl_run"), experiment_name="tpl_run"),
+        processor=_TemplateTagProcessor(),
+    )
+    backend, tok_sets = trainer._tokenize_train_prompt_sets(task)
+    assert backend == "hf" and len(tok_sets) == 4
+    trainer.run(auto_resume=False)
+    assert len(seen_template_ids) >= 3, f"Expected multi-template sampling during training, saw only {seen_template_ids}"
+
+    # 2. Verify Group-1 config & full SUN397 mirror settings
+    with open(ROOT_DIR / "configs/clip_mtil.yaml", "r", encoding="utf-8") as f:
+        cfg = yaml.safe_load(f)
+    assert cfg["model"]["text_target_modules"] == ["q_proj", "k_proj", "v_proj", "out_proj"]
+    assert float(cfg["adapter"]["merge_denoising_energy"]) == 1.0
+    assert cfg["training"]["max_steps_per_task"] is None
+    assert HF_MTIL_MIRRORS["SUN397"] == "dpdl-benchmark/sun397"
+    assert "tanganke/sun397" in HF_MTIL_FALLBACK_MIRRORS["SUN397"]
+
+    # 3. Verify uniform ImageFolder/HF-disk class normalization helper
+    ds = SyntheticMTILDataset(num_samples=15, num_classes=3, image_size=16, seed=0)
+    _, _, euro_clean = _normalize_task_classes_and_splits("EuroSAT", ds, ds, ["AnnualCrop", "SeaLake", "Forest"])
+    assert euro_clean == ["annual crop land", "lake or sea", "forest"]

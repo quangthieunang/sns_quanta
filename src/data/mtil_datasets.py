@@ -214,13 +214,16 @@ def clean_mtil_class_name(task_name: str, raw_name: str) -> str:
 # Reliable Hugging Face mirrors for MTIL datasets whose torchvision/Oxford VGG URLs are broken/flaky/huge
 HF_MTIL_MIRRORS: Dict[str, str] = {
     "StanfordCars": "tanganke/stanford_cars",
-    "SUN397": "tanganke/sun397",
+    "SUN397": "dpdl-benchmark/sun397",  # Full 108,754-img SUN397 (train 76.1k + val 10.9k = 87.0k train, 21.8k test)
     "Caltech101": "dpdl-benchmark/caltech101",
     "EuroSAT": "tanganke/eurosat",
     "Flowers": "dpdl-benchmark/oxford_flowers102",
     "Aircraft": "dpdl-benchmark/fgvc_aircraft",
     "DTD": "tanganke/dtd",
     "OxfordPet": "dpdl-benchmark/oxford_iiit_pet",
+}
+HF_MTIL_FALLBACK_MIRRORS: Dict[str, List[str]] = {
+    "SUN397": ["tanganke/sun397"],
 }
 
 # Common Kaggle dataset slugs for auto-discovery under /kaggle/input/
@@ -523,6 +526,31 @@ def resolve_dataset_root(
     return local_dir, False
 
 
+def _normalize_task_classes_and_splits(
+    task_name: str,
+    train_ds: Dataset,
+    test_ds: Dataset,
+    raw_names: Sequence[str],
+) -> Tuple[Dataset, Dataset, List[str]]:
+    """Apply canonical MTIL class-name normalization and Caltech101 100-class filtering uniformly across loaders."""
+    names_list = list(raw_names)
+    if task_name == "Flowers" and (
+        len(names_list) != len(FLOWERS102_CLASSES) or all(str(n).isdigit() for n in names_list)
+    ):
+        return train_ds, test_ds, list(FLOWERS102_CLASSES)
+    if task_name == "Caltech101" and names_list:
+        classes, label_map = _filter_caltech101_classes(names_list)
+        if len(label_map) < len(names_list):
+            tr_labels = _extract_labels(train_ds)
+            te_labels = _extract_labels(test_ds)
+            tr_keep = [i for i, y in enumerate(tr_labels) if y in label_map]
+            te_keep = [i for i, y in enumerate(te_labels) if y in label_map]
+            train_ds = RemappedSubset(train_ds, tr_keep, label_map, transform=None)
+            test_ds = RemappedSubset(test_ds, te_keep, label_map, transform=None)
+        return train_ds, test_ds, classes
+    return train_ds, test_ds, [clean_mtil_class_name(task_name, c) for c in names_list]
+
+
 def _try_load_hf_disk_pair(
     root: Path,
     train_transform: Callable,
@@ -537,11 +565,14 @@ def _try_load_hf_disk_pair(
 
         tr_hf = load_from_disk(str(train_dir))
         te_hf = load_from_disk(str(test_dir))
-        classes = list(tr_hf.features["label"].names)
+        raw_names = list(tr_hf.features["label"].names)
+        train_ds: Dataset = HFImageClassificationDataset(tr_hf, transform=train_transform)
+        test_ds: Dataset = HFImageClassificationDataset(te_hf, transform=eval_transform)
+        train_ds, test_ds, classes = _normalize_task_classes_and_splits(task_name, train_ds, test_ds, raw_names)
         return MTILTaskData(
             name=task_name,
-            train_dataset=HFImageClassificationDataset(tr_hf, transform=train_transform),
-            test_dataset=HFImageClassificationDataset(te_hf, transform=eval_transform),
+            train_dataset=train_ds,
+            test_dataset=test_ds,
             class_names=classes,
             templates=MTIL_TEMPLATES.get(task_name, ["a photo of a {}."]),
         )
@@ -554,22 +585,42 @@ def _load_from_hf_mirror(
     train_transform: Callable,
     eval_transform: Callable,
 ) -> MTILTaskData:
-    """Download/load a Hugging Face mirror (`train` [+ `val` for DTD/Flowers/Aircraft] + `test`)."""
+    """Download/load a Hugging Face mirror (`train` [+ `val` for DTD/Flowers/Aircraft/SUN397] + `test`)."""
     from datasets import load_dataset
 
-    repo_id = HF_MTIL_MIRRORS[task_name]
+    candidates = [HF_MTIL_MIRRORS[task_name]] + list(HF_MTIL_FALLBACK_MIRRORS.get(task_name, []))
     hf_cache = str(cache_dir / "hf_cache")
-    tr_hf = load_dataset(repo_id, split="train", cache_dir=hf_cache)
-    te_hf = load_dataset(repo_id, split="test", cache_dir=hf_cache)
+    last_exc: Optional[Exception] = None
+    tr_hf = None
+    te_hf = None
+    used_repo = candidates[0]
+    for repo_id in candidates:
+        try:
+            cand_tr = load_dataset(repo_id, split="train", cache_dir=hf_cache)
+            cand_te = load_dataset(repo_id, split="test", cache_dir=hf_cache)
+            if "image" not in cand_tr.column_names or "label" not in cand_tr.column_names:
+                raise KeyError(f"{repo_id} missing 'image'/'label' columns: {cand_tr.column_names}")
+            cand_lfeat = cand_tr.features.get("label")
+            cand_names = list(cand_lfeat.names) if (cand_lfeat is not None and hasattr(cand_lfeat, "names") and cand_lfeat.names) else []
+            if task_name != "Flowers" and not cand_names:
+                raise ValueError(f"{repo_id} has no ClassLabel names for {task_name}")
+            tr_hf, te_hf = cand_tr, cand_te
+            used_repo = repo_id
+            break
+        except Exception as exc:
+            last_exc = exc
+            continue
+    if tr_hf is None or te_hf is None:
+        raise RuntimeError(f"Failed loading HF mirrors {candidates} for {task_name}") from last_exc
 
     train_ds: Dataset = HFImageClassificationDataset(tr_hf, transform=train_transform)
     test_ds: Dataset = HFImageClassificationDataset(te_hf, transform=eval_transform)
 
-    # Merge official validation split into training for DTD/Flowers/Aircraft (matching ZSCL/KeepLoRA)
-    if task_name in ("DTD", "Flowers", "Aircraft"):
+    # Merge official validation split into training (DTD/Flowers/Aircraft/SUN397 -> full 87k SUN397 train!)
+    if task_name in ("DTD", "Flowers", "Aircraft", "SUN397"):
         for val_split in ("validation", "val"):
             try:
-                val_hf = load_dataset(repo_id, split=val_split, cache_dir=hf_cache)
+                val_hf = load_dataset(used_repo, split=val_split, cache_dir=hf_cache)
                 if len(val_hf) > 0:
                     val_ds = HFImageClassificationDataset(val_hf, transform=train_transform)
                     train_ds = ConcatDataset([train_ds, val_ds])
@@ -578,20 +629,12 @@ def _load_from_hf_mirror(
                 continue
 
     label_feat = tr_hf.features.get("label")
-    raw_names = list(label_feat.names) if (label_feat is not None and hasattr(label_feat, "names") and label_feat.names) else []
-    if task_name == "Flowers" and (len(raw_names) != len(FLOWERS102_CLASSES) or all(str(n).isdigit() for n in raw_names)):
-        classes = list(FLOWERS102_CLASSES)
-    elif task_name == "Caltech101" and raw_names:
-        classes, label_map = _filter_caltech101_classes(raw_names)
-        if len(label_map) < len(raw_names):
-            tr_labels = _extract_labels(train_ds)
-            te_labels = _extract_labels(test_ds)
-            tr_keep = [i for i, y in enumerate(tr_labels) if y in label_map]
-            te_keep = [i for i, y in enumerate(te_labels) if y in label_map]
-            train_ds = RemappedSubset(train_ds, tr_keep, label_map, transform=None)
-            test_ds = RemappedSubset(test_ds, te_keep, label_map, transform=None)
-    else:
-        classes = [clean_mtil_class_name(task_name, c) for c in raw_names]
+    raw_names = (
+        list(label_feat.names)
+        if (label_feat is not None and hasattr(label_feat, "names") and label_feat.names)
+        else []
+    )
+    train_ds, test_ds, classes = _normalize_task_classes_and_splits(task_name, train_ds, test_ds, raw_names)
 
     return MTILTaskData(
         name=task_name,
@@ -612,13 +655,16 @@ def _try_load_imagefolder_pair(
     train_dir = root / "train"
     test_dir = root / "test" if (root / "test").is_dir() else root / "val"
     if train_dir.is_dir() and test_dir.is_dir():
-        train_ds = datasets.ImageFolder(str(train_dir), transform=train_transform)
-        test_ds = datasets.ImageFolder(str(test_dir), transform=eval_transform)
+        train_ds: Dataset = datasets.ImageFolder(str(train_dir), transform=train_transform)
+        test_ds: Dataset = datasets.ImageFolder(str(test_dir), transform=eval_transform)
+        train_ds, test_ds, classes = _normalize_task_classes_and_splits(
+            task_name, train_ds, test_ds, list(train_ds.classes)
+        )
         return MTILTaskData(
             name=task_name,
             train_dataset=train_ds,
             test_dataset=test_ds,
-            class_names=list(train_ds.classes),
+            class_names=classes,
             templates=MTIL_TEMPLATES.get(task_name, ["a photo of a {}."]),
         )
     return None
@@ -725,7 +771,8 @@ def load_single_mtil_task(
             return _maybe_cap_task(hf_task, max_train_samples, max_test_samples, seed)
     elif task_name == "SUN397":
         # Prefer pre-extracted full local SUN397 (108k imgs, 80/20 split -> ~87k train) if present;
-        # otherwise fall back cleanly to tanganke/sun397 (19,850/19,850 official partition 1).
+        # otherwise download full 108k SUN397 from Hugging Face (`dpdl-benchmark/sun397`: train+val=87k, test=21.8k)
+        # with automatic fallback to `tanganke/sun397`.
         try:
             full_ds = datasets.SUN397(root=root_str, download=False)
             classes = [clean_mtil_class_name("SUN397", c) for c in full_ds.classes]

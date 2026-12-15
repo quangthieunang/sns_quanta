@@ -204,15 +204,24 @@ class CLIPContinualTrainer:
         self._text_feature_cache[task.name] = feats.cpu()
         return feats
 
-    def _tokenize_train_prompts(self, task: MTILTaskData) -> Tuple[str, Any]:
-        """Pre-tokenize canonical class prompts once per task for trainable Text Encoder steps."""
-        prompts = task.build_prompts()
+    def _tokenize_train_prompt_sets(self, task: MTILTaskData) -> Tuple[str, List[Any]]:
+        """Pre-tokenize all class prompt templates once per task so trainable Text Encoder aligns with multi-template eval."""
+        prompt_sets = task.build_prompt_sets() if hasattr(task, "build_prompt_sets") else [task.build_prompts()]
         if hasattr(self.model, "get_text_features") and self.processor is not None:
-            inputs = self.processor(text=prompts, return_tensors="pt", padding=True, truncation=True)
-            return "hf", {k: v.to(self.hw.torch_device) for k, v in inputs.items()}
+            tokenized_sets = []
+            for prompts in prompt_sets:
+                inputs = self.processor(text=prompts, return_tensors="pt", padding=True, truncation=True)
+                tokenized_sets.append({k: v.to(self.hw.torch_device) for k, v in inputs.items()})
+            return "hf", tokenized_sets
         if hasattr(self.model, "encode_text") and self.processor is not None:
-            return "open_clip", self.processor(prompts).to(self.hw.torch_device)
+            tokenized_sets = [self.processor(prompts).to(self.hw.torch_device) for prompts in prompt_sets]
+            return "open_clip", tokenized_sets
         raise RuntimeError("Trainable text adapters require a CLIPProcessor / tokenizer.")
+
+    def _tokenize_train_prompts(self, task: MTILTaskData) -> Tuple[str, Any]:
+        """Backward-compatible helper returning the primary tokenized prompt set."""
+        backend, sets = self._tokenize_train_prompt_sets(task)
+        return backend, sets[0]
 
     def _encode_text_trainable(self, text_backend: str, tokenized: Any) -> torch.Tensor:
         """Compute normalized class text features WITH autograd enabled (for Dual-Encoder CL)."""
@@ -327,16 +336,18 @@ class CLIPContinualTrainer:
             self._text_feature_cache.clear()
         return float(np.mean(eranks)) if eranks else 0.0
 
-    def _train_single_task(self, task: MTILTaskData) -> Dict[str, float]:
+    def _train_single_task(self, task: MTILTaskData, task_idx: int = 0) -> Dict[str, float]:
         """Step B: Train adapter parameters on a single task with AMP + Tensor-Anchor loss."""
         self.model.train()
         train_text_live = self.has_text_adapters and self._custom_text_encoder_fn is None and self.processor is not None
         if train_text_live:
-            text_backend, tokenized_train = self._tokenize_train_prompts(task)
+            text_backend, tokenized_train_sets = self._tokenize_train_prompt_sets(task)
             cached_text_feats: Optional[torch.Tensor] = None
+            prompt_rng = np.random.default_rng(self.seed + task_idx * 9973)
         else:
-            text_backend, tokenized_train = "", None
+            text_backend, tokenized_train_sets = "", []
             cached_text_feats = self._get_text_features(task)
+            prompt_rng = None
         logit_scale = self._get_logit_scale()
 
         trainable_params = [p for p in self.model.parameters() if p.requires_grad]
@@ -394,11 +405,15 @@ class CLIPContinualTrainer:
 
                 with get_amp_context(self.hw):
                     img_feats = self._encode_images(images)
-                    text_feats = (
-                        self._encode_text_trainable(text_backend, tokenized_train)
-                        if train_text_live
-                        else cached_text_feats
-                    )
+                    if train_text_live:
+                        tpl_idx = (
+                            0
+                            if len(tokenized_train_sets) == 1
+                            else int(prompt_rng.integers(0, len(tokenized_train_sets)))
+                        )
+                        text_feats = self._encode_text_trainable(text_backend, tokenized_train_sets[tpl_idx])
+                    else:
+                        text_feats = cached_text_feats
                     assert text_feats is not None
                     logits = logit_scale * (img_feats @ text_feats.T)
                     task_loss = F.cross_entropy(logits, labels)
@@ -492,7 +507,7 @@ class CLIPContinualTrainer:
             projectors, spec_diag = self._prepare_all_layers(task_idx)
 
             # Step B: Train on Task t
-            train_stats = self._train_single_task(task)
+            train_stats = self._train_single_task(task, task_idx=task_idx)
 
             # Step C: Lossless merge into FP32 master weight & compute Effective Rank
             mean_erank = self._merge_all_layers(projectors)
