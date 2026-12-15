@@ -13,6 +13,7 @@ Supports:
 from __future__ import annotations
 
 import os
+import re
 from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
@@ -21,7 +22,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 import numpy as np
 import torch
 from PIL import Image
-from torch.utils.data import Dataset, Subset
+from torch.utils.data import ConcatDataset, Dataset, Subset
 from torchvision import datasets, transforms
 
 MTIL_ORDER_I: List[str] = [
@@ -141,7 +142,7 @@ FLOWERS102_CLASSES: List[str] = [
     "bolero deep blue", "wallflower", "marigold", "buttercup",
     "oxeye daisy", "common dandelion", "petunia", "wild pansy",
     "primula", "sunflower", "pelargonium", "bishop of llandaff",
-    "gaura", "geranium", "orange dahlia", "pink-yellow dahlia?",
+    "gaura", "geranium", "orange dahlia", "pink-yellow dahlia",
     "cautleya spicata", "japanese anemone", "black-eyed susan", "silverbush",
     "californian poppy", "osteospermum", "spring crocus", "bearded iris",
     "windflower", "tree poppy", "gazania", "azalea",
@@ -154,6 +155,61 @@ FLOWERS102_CLASSES: List[str] = [
     "mallow", "mexican petunia", "bromelia", "blanket flower",
     "trumpet creeper", "blackberry lily",
 ]
+
+# Official OpenAI CLIP / ZSCL / KeepLoRA natural-language EuroSAT class names
+# (fixes raw torchvision CamelCase names like 'HerbaceousVegetation', 'SeaLake', 'PermanentCrop')
+EUROSAT_CLASS_MAP: Dict[str, str] = {
+    "annualcrop": "annual crop land",
+    "forest": "forest",
+    "herbaceousvegetation": "brushland or shrubland",
+    "highway": "highway or road",
+    "industrial": "industrial buildings or commercial buildings",
+    "pasture": "pasture land",
+    "permanentcrop": "permanent crop land",
+    "residential": "residential buildings or homes or apartments",
+    "river": "river",
+    "sealake": "lake or sea",
+}
+
+# Standard CoOp / ZSCL / KeepLoRA Caltech101 filtering & class-name cleanup:
+# Removes clutter ('BACKGROUND_Google') and duplicate cropped faces ('Faces_easy') -> 100 clean classes.
+CALTECH101_EXCLUDE = {"background_google", "faces_easy"}
+CALTECH101_RENAME_MAP: Dict[str, str] = {
+    "faces": "face",
+    "leopards": "leopard",
+    "motorbikes": "motorbike",
+    "airplanes": "airplane",
+    "snoopy": "snoopy (cartoon beagle)",
+    "yin_yang": "yin and yang symbol",
+}
+
+
+def clean_mtil_class_name(task_name: str, raw_name: str) -> str:
+    """Normalize raw dataset folder/label names into natural English matching CLIP / ZSCL / KeepLoRA."""
+    name = str(raw_name).strip()
+    t_low = task_name.lower()
+
+    if t_low == "eurosat":
+        key = re.sub(r"[\s_\-]+", "", name.lower())
+        if key in EUROSAT_CLASS_MAP:
+            return EUROSAT_CLASS_MAP[key]
+
+    if t_low == "caltech101":
+        key = name.lower().replace(" ", "_")
+        if key in CALTECH101_RENAME_MAP:
+            return CALTECH101_RENAME_MAP[key]
+        return name.replace("_", " ").strip()
+
+    if t_low == "sun397":
+        # Strip leading single-letter directory prefix (e.g. 'a/abbey' -> 'abbey') and replace '/' & '_'
+        name = re.sub(r"^[a-zA-Z]/", "", name)
+        return name.replace("/", " ").replace("_", " ").strip()
+
+    if t_low == "flowers":
+        return name.rstrip("?").replace("_", " ").strip()
+
+    return name.replace("_", " ").strip()
+
 
 # Reliable Hugging Face mirrors for MTIL datasets whose torchvision/Oxford VGG URLs are broken/flaky/huge
 HF_MTIL_MIRRORS: Dict[str, str] = {
@@ -179,7 +235,7 @@ DEFAULT_KAGGLE_SLUGS: Dict[str, List[str]] = {
     "MNIST": ["mnist", "mtil-datasets/MNIST"],
     "OxfordPet": ["oxford-iiit-pet", "oxfordpet", "mtil-datasets/OxfordPet"],
     "StanfordCars": ["stanford-cars-dataset", "stanford-cars", "mtil-datasets/StanfordCars"],
-    "SUN397": ["sun397", "mtil-datasets/SUN397"],
+    "SUN397": ["sun397", "sun397-dataset", "mtil-datasets/SUN397"],
 }
 
 
@@ -200,22 +256,25 @@ def _to_rgb(img: Any) -> Image.Image:
     return img
 
 
-def build_clip_transforms(image_size: int = 224, is_train: bool = True) -> transforms.Compose:
-    """Standard OpenAI CLIP ViT-B/16 image transforms (RGB-safe for MNIST/Caltech)."""
+def build_clip_transforms(
+    image_size: int = 224,
+    is_train: bool = True,
+    allow_hflip: bool = True,
+) -> transforms.Compose:
+    """Standard OpenAI CLIP ViT-B/16 image transforms (RGB-safe; disables horizontal flip for MNIST)."""
     mean = (0.48145466, 0.4578275, 0.40821073)
     std = (0.26862954, 0.26130258, 0.27577711)
     if is_train:
-        return transforms.Compose(
-            [
-                transforms.Lambda(_to_rgb),
-                transforms.RandomResizedCrop(
-                    image_size, scale=(0.8, 1.0), interpolation=transforms.InterpolationMode.BICUBIC
-                ),
-                transforms.RandomHorizontalFlip(),
-                transforms.ToTensor(),
-                transforms.Normalize(mean=mean, std=std),
-            ]
-        )
+        ops: List[Any] = [
+            transforms.Lambda(_to_rgb),
+            transforms.RandomResizedCrop(
+                image_size, scale=(0.8, 1.0), interpolation=transforms.InterpolationMode.BICUBIC
+            ),
+        ]
+        if allow_hflip:
+            ops.append(transforms.RandomHorizontalFlip())
+        ops.extend([transforms.ToTensor(), transforms.Normalize(mean=mean, std=std)])
+        return transforms.Compose(ops)
     return transforms.Compose(
         [
             transforms.Lambda(_to_rgb),
@@ -243,6 +302,33 @@ class TransformSubset(Dataset):
         if self.transform is not None:
             img = self.transform(img)
         return img, int(label)
+
+
+class RemappedSubset(Dataset):
+    """Subset wrapper that excludes filtered classes, remaps label IDs to 0..C-1, and applies transform."""
+
+    def __init__(
+        self,
+        base_dataset: Dataset,
+        indices: Sequence[int],
+        label_map: Dict[int, int],
+        transform: Optional[Callable] = None,
+    ):
+        self.base_dataset = base_dataset
+        self.indices = list(indices)
+        self.label_map = dict(label_map)
+        self.transform = transform
+        raw_labels = _extract_labels(base_dataset)
+        self.targets: List[int] = [self.label_map[int(raw_labels[i])] for i in self.indices]
+
+    def __len__(self) -> int:
+        return len(self.indices)
+
+    def __getitem__(self, idx: int) -> Tuple[Any, int]:
+        img, label = self.base_dataset[self.indices[idx]]
+        if self.transform is not None:
+            img = self.transform(img)
+        return img, self.label_map[int(label)]
 
 
 class HFImageClassificationDataset(Dataset):
@@ -280,6 +366,11 @@ def _extract_labels(dataset: Dataset) -> List[int]:
         vals = getattr(dataset, "y")
         if vals is not None and len(vals) == len(dataset):
             return [int(v) for v in vals]
+    if isinstance(dataset, ConcatDataset):
+        out_labels: List[int] = []
+        for sub in dataset.datasets:
+            out_labels.extend(_extract_labels(sub))
+        return out_labels
     if isinstance(dataset, Subset):
         parent_labels = _extract_labels(dataset.dataset)
         return [parent_labels[i] for i in dataset.indices]
@@ -289,6 +380,26 @@ def _extract_labels(dataset: Dataset) -> List[int]:
     if hasattr(dataset, "samples"):
         return [int(s[1]) for s in dataset.samples]
     return [int(dataset[i][1]) for i in range(len(dataset))]
+
+
+def _filter_caltech101_classes(
+    classes: Sequence[str],
+) -> Tuple[List[str], Dict[int, int]]:
+    """
+    Filter out 'BACKGROUND_Google' and duplicate 'Faces_easy' from Caltech101 (matching CoOp/ZSCL/KeepLoRA).
+    Returns `(cleaned_class_names, old_to_new_label_map)`.
+    """
+    cleaned: List[str] = []
+    label_map: Dict[int, int] = {}
+    for old_idx, raw_name in enumerate(classes):
+        norm_key = str(raw_name).strip().lower().replace(" ", "_")
+        # Strip optional numeric prefixes like '101_background_google'
+        norm_key_no_num = re.sub(r"^\d+_?", "", norm_key)
+        if norm_key in CALTECH101_EXCLUDE or norm_key_no_num in CALTECH101_EXCLUDE:
+            continue
+        label_map[old_idx] = len(cleaned)
+        cleaned.append(clean_mtil_class_name("Caltech101", raw_name))
+    return cleaned, label_map
 
 
 def _stratified_split_indices(labels: Sequence[int], train_ratio: float = 0.8, seed: int = 42) -> Tuple[List[int], List[int]]:
@@ -361,12 +472,13 @@ class MTILTaskData:
 
     def build_prompts(self) -> List[str]:
         template = self.templates[0] if self.templates else "a photo of a {}."
-        return [template.format(c.replace("_", " ")) for c in self.class_names]
+        return [template.format(clean_mtil_class_name(self.name, c)) for c in self.class_names]
 
     def build_prompt_sets(self) -> List[List[str]]:
         """Return per-template prompt lists `[num_templates][num_classes]` for CLIP ensembling."""
         tmpls = self.templates if self.templates else ["a photo of a {}."]
-        return [[t.format(c.replace("_", " ")) for c in self.class_names] for t in tmpls]
+        cleaned = [clean_mtil_class_name(self.name, c) for c in self.class_names]
+        return [[t.format(c) for c in cleaned] for t in tmpls]
 
 
 def resolve_dataset_root(
@@ -442,23 +554,49 @@ def _load_from_hf_mirror(
     train_transform: Callable,
     eval_transform: Callable,
 ) -> MTILTaskData:
-    """Download/load a Hugging Face mirror (`train` + `test` splits) cleanly with local cache."""
+    """Download/load a Hugging Face mirror (`train` [+ `val` for DTD/Flowers/Aircraft] + `test`)."""
     from datasets import load_dataset
 
     repo_id = HF_MTIL_MIRRORS[task_name]
     hf_cache = str(cache_dir / "hf_cache")
     tr_hf = load_dataset(repo_id, split="train", cache_dir=hf_cache)
     te_hf = load_dataset(repo_id, split="test", cache_dir=hf_cache)
+
+    train_ds: Dataset = HFImageClassificationDataset(tr_hf, transform=train_transform)
+    test_ds: Dataset = HFImageClassificationDataset(te_hf, transform=eval_transform)
+
+    # Merge official validation split into training for DTD/Flowers/Aircraft (matching ZSCL/KeepLoRA)
+    if task_name in ("DTD", "Flowers", "Aircraft"):
+        for val_split in ("validation", "val"):
+            try:
+                val_hf = load_dataset(repo_id, split=val_split, cache_dir=hf_cache)
+                if len(val_hf) > 0:
+                    val_ds = HFImageClassificationDataset(val_hf, transform=train_transform)
+                    train_ds = ConcatDataset([train_ds, val_ds])
+                break
+            except Exception:
+                continue
+
     label_feat = tr_hf.features.get("label")
     raw_names = list(label_feat.names) if (label_feat is not None and hasattr(label_feat, "names") and label_feat.names) else []
     if task_name == "Flowers" and (len(raw_names) != len(FLOWERS102_CLASSES) or all(str(n).isdigit() for n in raw_names)):
         classes = list(FLOWERS102_CLASSES)
+    elif task_name == "Caltech101" and raw_names:
+        classes, label_map = _filter_caltech101_classes(raw_names)
+        if len(label_map) < len(raw_names):
+            tr_labels = _extract_labels(train_ds)
+            te_labels = _extract_labels(test_ds)
+            tr_keep = [i for i, y in enumerate(tr_labels) if y in label_map]
+            te_keep = [i for i, y in enumerate(te_labels) if y in label_map]
+            train_ds = RemappedSubset(train_ds, tr_keep, label_map, transform=None)
+            test_ds = RemappedSubset(test_ds, te_keep, label_map, transform=None)
     else:
-        classes = raw_names
+        classes = [clean_mtil_class_name(task_name, c) for c in raw_names]
+
     return MTILTaskData(
         name=task_name,
-        train_dataset=HFImageClassificationDataset(tr_hf, transform=train_transform),
-        test_dataset=HFImageClassificationDataset(te_hf, transform=eval_transform),
+        train_dataset=train_ds,
+        test_dataset=test_ds,
         class_names=classes,
         templates=MTIL_TEMPLATES.get(task_name, ["a photo of a {}."]),
     )
@@ -497,7 +635,8 @@ def load_single_mtil_task(
     seed: int = 42,
 ) -> MTILTaskData:
     """Load one MTIL dataset cleanly with automatic Kaggle mapping or torchvision download."""
-    train_tf = build_clip_transforms(image_size=image_size, is_train=True)
+    # Never horizontally flip handwritten digits in MNIST (e.g., 2 <-> 5, 6, 9)
+    train_tf = build_clip_transforms(image_size=image_size, is_train=True, allow_hflip=(task_name != "MNIST"))
     eval_tf = build_clip_transforms(image_size=image_size, is_train=False)
     root, is_kaggle_ro = resolve_dataset_root(task_name, data_root=data_root, kaggle_input_map=kaggle_input_map)
     allow_dl = download and (not is_kaggle_ro)
@@ -530,9 +669,12 @@ def load_single_mtil_task(
         classes = list(train_ds.classes)
     elif task_name == "DTD":
         try:
-            train_ds = datasets.DTD(root=root_str, split="train", download=allow_dl, transform=train_tf)
+            # Merge official train (1,880) + val (1,880) = 3,760 train images (matching ZSCL / KeepLoRA)
+            tr_split = datasets.DTD(root=root_str, split="train", download=allow_dl, transform=train_tf)
+            val_split = datasets.DTD(root=root_str, split="val", download=allow_dl, transform=train_tf)
+            train_ds = ConcatDataset([tr_split, val_split])
             test_ds = datasets.DTD(root=root_str, split="test", download=allow_dl, transform=eval_tf)
-            classes = list(train_ds.classes)
+            classes = list(tr_split.classes)
         except Exception:
             if not allow_dl:
                 raise
@@ -540,7 +682,10 @@ def load_single_mtil_task(
             return _maybe_cap_task(hf_task, max_train_samples, max_test_samples, seed)
     elif task_name == "Flowers":
         try:
-            train_ds = datasets.Flowers102(root=root_str, split="train", download=allow_dl, transform=train_tf)
+            # Merge official train (1,020) + val (1,020) = 2,040 train images (matching ZSCL / KeepLoRA)
+            tr_split = datasets.Flowers102(root=root_str, split="train", download=allow_dl, transform=train_tf)
+            val_split = datasets.Flowers102(root=root_str, split="val", download=allow_dl, transform=train_tf)
+            train_ds = ConcatDataset([tr_split, val_split])
             test_ds = datasets.Flowers102(root=root_str, split="test", download=allow_dl, transform=eval_tf)
             classes = list(FLOWERS102_CLASSES)
         except Exception:
@@ -579,11 +724,11 @@ def load_single_mtil_task(
             hf_task = _load_from_hf_mirror(task_name, root, train_tf, eval_tf)
             return _maybe_cap_task(hf_task, max_train_samples, max_test_samples, seed)
     elif task_name == "SUN397":
-        # Prefer pre-extracted local SUN397 if present; otherwise use tanganke/sun397 (13.5GB w/ official
-        # 19,850/19,850 train/test split instead of Princeton's 37GB raw archive).
+        # Prefer pre-extracted full local SUN397 (108k imgs, 80/20 split -> ~87k train) if present;
+        # otherwise fall back cleanly to tanganke/sun397 (19,850/19,850 official partition 1).
         try:
             full_ds = datasets.SUN397(root=root_str, download=False)
-            classes = list(full_ds.classes)
+            classes = [clean_mtil_class_name("SUN397", c) for c in full_ds.classes]
             labels = _extract_labels(full_ds)
             tr_idx, te_idx = _stratified_split_indices(labels, train_ratio=0.8, seed=seed)
             train_ds = TransformSubset(full_ds, tr_idx, transform=train_tf)
@@ -593,14 +738,28 @@ def load_single_mtil_task(
                 raise
             hf_task = _load_from_hf_mirror(task_name, root, train_tf, eval_tf)
             return _maybe_cap_task(hf_task, max_train_samples, max_test_samples, seed)
-    elif task_name in ("Caltech101", "EuroSAT"):
+    elif task_name == "Caltech101":
         try:
-            if task_name == "Caltech101":
-                full_ds = datasets.Caltech101(root=root_str, download=allow_dl)
-                classes = list(full_ds.categories)
-            else:
-                full_ds = datasets.EuroSAT(root=root_str, download=allow_dl)
-                classes = list(full_ds.classes)
+            full_ds = datasets.Caltech101(root=root_str, download=allow_dl)
+            # Exclude 'BACKGROUND_Google' and duplicate 'Faces_easy' (standard CoOp/ZSCL/KeepLoRA -> 100 clean classes)
+            classes, label_map = _filter_caltech101_classes(full_ds.categories)
+            raw_labels = _extract_labels(full_ds)
+            kept_indices = [i for i, y in enumerate(raw_labels) if y in label_map]
+            kept_mapped_labels = [label_map[raw_labels[i]] for i in kept_indices]
+            tr_rel, te_rel = _stratified_split_indices(kept_mapped_labels, train_ratio=0.8, seed=seed)
+            tr_idx = [kept_indices[i] for i in tr_rel]
+            te_idx = [kept_indices[i] for i in te_rel]
+            train_ds = RemappedSubset(full_ds, tr_idx, label_map, transform=train_tf)
+            test_ds = RemappedSubset(full_ds, te_idx, label_map, transform=eval_tf)
+        except Exception:
+            if not allow_dl:
+                raise
+            hf_task = _load_from_hf_mirror(task_name, root, train_tf, eval_tf)
+            return _maybe_cap_task(hf_task, max_train_samples, max_test_samples, seed)
+    elif task_name == "EuroSAT":
+        try:
+            full_ds = datasets.EuroSAT(root=root_str, download=allow_dl)
+            classes = [clean_mtil_class_name("EuroSAT", c) for c in full_ds.classes]
             labels = _extract_labels(full_ds)
             tr_idx, te_idx = _stratified_split_indices(labels, train_ratio=0.8, seed=seed)
             train_ds = TransformSubset(full_ds, tr_idx, transform=train_tf)

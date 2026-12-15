@@ -557,3 +557,56 @@ def test_dual_subspace_tikhonov_exact_wp_invariance_and_tail_floor():
     y_after = layer(x_t2).detach()
     assert (y_before - y_after).abs().max().item() < 1e-4
     assert (delta_w2 @ W_p).abs().max().item() < 1e-5
+
+
+def test_mtil_dataset_alignment_clean_names_caltech_filter_concat_and_mnist_hflip():
+    """Verify official MTIL/ZSCL/KeepLoRA dataset alignment fixes in mtil_datasets.py."""
+    from torch.utils.data import ConcatDataset
+    from torchvision import transforms as T
+    from src.data.mtil_datasets import (
+        RemappedSubset,
+        SyntheticMTILDataset,
+        _extract_labels,
+        _filter_caltech101_classes,
+        build_clip_transforms,
+        build_representative_subset,
+        clean_mtil_class_name,
+    )
+
+    # 1. EuroSAT natural-language class names (fixing CamelCase zero-shot bug)
+    assert clean_mtil_class_name("EuroSAT", "HerbaceousVegetation") == "brushland or shrubland"
+    assert clean_mtil_class_name("EuroSAT", "SeaLake") == "lake or sea"
+    assert clean_mtil_class_name("EuroSAT", "AnnualCrop") == "annual crop land"
+
+    # 2. SUN397 slash/prefix cleanup & Flowers trailing '?' cleanup
+    assert clean_mtil_class_name("SUN397", "c/church/indoor") == "church indoor"
+    assert clean_mtil_class_name("SUN397", "a/airport_terminal") == "airport terminal"
+    assert clean_mtil_class_name("Flowers", "pink-yellow dahlia?") == "pink-yellow dahlia"
+
+    # 3. Caltech101 excludes BACKGROUND_Google and duplicate Faces_easy + remaps labels contiguously
+    raw_caltech = ["BACKGROUND_Google", "Faces", "Faces_easy", "Motorbikes", "airplanes"]
+    cleaned, lmap = _filter_caltech101_classes(raw_caltech)
+    assert cleaned == ["face", "motorbike", "airplane"]
+    assert lmap == {1: 0, 3: 1, 4: 2}
+
+    base = SyntheticMTILDataset(num_samples=25, num_classes=5, image_size=16, seed=0)
+    keep_idx = [i for i, y in enumerate(base.targets) if y in lmap]
+    remapped = RemappedSubset(base, keep_idx, lmap, transform=None)
+    assert len(remapped) == 15
+    assert set(_extract_labels(remapped)) == {0, 1, 2}
+    _, y0 = remapped[0]
+    assert y0 in {0, 1, 2}
+
+    # 4. ConcatDataset label extraction & representative subsetting (for DTD / Flowers train+val)
+    ds_a = SyntheticMTILDataset(num_samples=20, num_classes=4, image_size=16, seed=1)
+    ds_b = SyntheticMTILDataset(num_samples=20, num_classes=4, image_size=16, seed=2)
+    merged = ConcatDataset([ds_a, ds_b])
+    assert len(_extract_labels(merged)) == 40
+    sub = build_representative_subset(merged, max_samples=16, seed=42)
+    assert len(sub) == 16
+
+    # 5. MNIST disables RandomHorizontalFlip while natural datasets keep it
+    tf_mnist = build_clip_transforms(image_size=224, is_train=True, allow_hflip=False)
+    tf_nat = build_clip_transforms(image_size=224, is_train=True, allow_hflip=True)
+    assert not any(isinstance(op, T.RandomHorizontalFlip) for op in tf_mnist.transforms)
+    assert any(isinstance(op, T.RandomHorizontalFlip) for op in tf_nat.transforms)
