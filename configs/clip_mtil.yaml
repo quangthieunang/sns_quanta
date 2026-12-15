@@ -33,10 +33,10 @@ adapter:
   text_alpha: 0.25             # Gentle Text Encoder scale to align class prompts without distorting unseen vocab
   alpha_schedule: shallow_to_deep  # KeepLoRA++-style depth scaling
   alpha_min_ratio: 0.2         # Optimal gamma=0.2 (shallowest layer gets 20% of deepest layer update)
-  r_null: 768                  # Full-Spectrum Dual-Subspace Constrained Tikhonov on CLIP d=768 (0% truncation cliff)
-  text_r_null: 512             # Full-Spectrum Dual-Subspace Constrained Tikhonov on Text d=512
-  damping_lambda: 0.05         # Tight residual Tikhonov damping inside W_p^perp
-  tail_floor_damping: true     # Smooth isotropic tail floor whenever r_null < d_in (crucial for LLaVA d=4096)
+  r_null: 128                  # Top-128 dominant past-task spikes inside W_p^perp (~73-99% residual energy), keeping ~310+ free dims at gain=1.0
+  text_r_null: 64              # Top-64 dominant past-task spikes inside Text W_p^perp
+  damping_lambda: 0.25         # Balanced Tikhonov damping (paired with time_scaling=linear so late tasks never freeze)
+  tail_floor_damping: false    # Keep bottom ~310 residual dims completely open (gain=1.0) on CLIP
   pretrained_energy_vision: 0.85  # Exact SVD W_p hard-invariance on Vision (matches KeepLoRA eps_w=0.85 from Task 1)
   pretrained_energy_text: 0.20    # Exact SVD W_p hard-invariance on Text (matches KeepLoRA eps_w=0.20 from Task 1)
   merge_denoising_energy: 0.95    # Post-task Spectral Denoising (strips 5% SGD noise tail, preserves high-rank signal)
@@ -44,7 +44,7 @@ adapter:
   quanta_dropout: 0.0
   projection_mode: soft        # soft | hard | none
   trace_normalize: true        # Scale-invariant trace normalization
-  time_scaling: none           # none | linear | sqrt
+  time_scaling: linear         # lambda_eff = (t-1) * lambda -> keeps mean covariance damping invariant across 11 tasks
   pretrained_prior_beta: 0.0   # Superseded by exact Dual-Subspace W_p (pretrained_energy_vision/text)
   share_qkv_covariance: true   # Shares C_cum across q_proj/k_proj/v_proj (cuts covariance RAM 3x)
   fp32_master: true            # Exact CPU FP32 master weights (zero BF16/FP16 drift)
