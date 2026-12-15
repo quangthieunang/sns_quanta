@@ -101,6 +101,8 @@ class CLIPContinualTrainer:
         self.eigh_device = str(config.get("eigh_device", hw.recommended_eigh_device))
         self.min_steps_per_task = config.get("min_steps_per_task", None)
         self.max_steps_per_task = config.get("max_steps_per_task", None)
+        self.early_stop_loss = config.get("early_stop_loss", None)
+        self.early_stop_min_steps = int(config.get("early_stop_min_steps", 2500))
 
         # Build shared covariance registry for SNS-QuanTA, Null-Space LoRA, and KeepLoRA
         self.sns_layers = get_sns_quanta_layers(self.model)
@@ -379,6 +381,8 @@ class CLIPContinualTrainer:
         steps_done = 0
 
         for _epoch in range(num_epochs_needed):
+            epoch_loss = 0.0
+            epoch_steps = 0
             for images, labels in loader:
                 if steps_done >= total_steps:
                     break
@@ -426,11 +430,21 @@ class CLIPContinualTrainer:
                     scheduler.step()
                 speed.end_step(batch_size=images.shape[0])
 
-                running_loss += float(task_loss.item())
+                loss_val = float(task_loss.item())
+                running_loss += loss_val
                 running_anchor += float(anchor_loss.item())
+                epoch_loss += loss_val
+                epoch_steps += 1
                 steps_done += 1
 
             if steps_done >= total_steps:
+                break
+            if (
+                self.early_stop_loss is not None
+                and steps_done >= self.early_stop_min_steps
+                and epoch_steps > 0
+                and (epoch_loss / epoch_steps) <= float(self.early_stop_loss)
+            ):
                 break
 
         return {
@@ -502,6 +516,7 @@ class CLIPContinualTrainer:
             log_entry = {
                 "task_idx": task_idx,
                 "task_name": task.name,
+                "steps": train_stats["steps"],
                 "train_loss": train_stats["train_loss"],
                 "anchor_loss": train_stats["anchor_loss"],
                 "eval_self": row_scores[task_idx],
@@ -515,7 +530,8 @@ class CLIPContinualTrainer:
             task_logs.append(log_entry)
             self.logger.info(
                 f"Task {task_idx + 1}/{T} ({task.name}) done in {duration_sec:.1f}s | "
-                f"Self Acc={row_scores[task_idx]:.2f}% | erank={mean_erank:.1f} | "
+                f"Self Acc={row_scores[task_idx]:.2f}% | steps={train_stats['steps']} | "
+                f"loss={train_stats['train_loss']:.3f} | erank={mean_erank:.1f} | "
                 f"step={train_stats['step_ms']:.1f}ms | Peak VRAM={train_stats['peak_vram_mb']:.0f}MB"
             )
 

@@ -610,3 +610,59 @@ def test_mtil_dataset_alignment_clean_names_caltech_filter_concat_and_mnist_hfli
     tf_nat = build_clip_transforms(image_size=224, is_train=True, allow_hflip=True)
     assert not any(isinstance(op, T.RandomHorizontalFlip) for op in tf_mnist.transforms)
     assert any(isinstance(op, T.RandomHorizontalFlip) for op in tf_nat.transforms)
+
+
+def test_fused_weight_space_projection_matches_input_space_with_projector():
+    """Verify fused weight-space projection (M >= materialize_threshold) matches input-space projection
+    in forward output, input gradient dx, and all 6 gate gradients for both d_tail=0 and d_tail>0."""
+    torch.manual_seed(17)
+    d = 64
+    base = nn.Linear(d, d)
+    U_r, _ = torch.linalg.qr(torch.randn(d, 24))
+    d_r = torch.cat([torch.ones(12), torch.linspace(0.9, 0.2, 12)])
+
+    for d_tail in (0.0, 0.15):
+        layer_in = SNSQuanTALinear.from_linear(
+            base, per_dim_features=[4, 4, 2, 2], alpha=0.65, init_mode="orthogonal", materialize_threshold=10000
+        )
+        layer_fused = SNSQuanTALinear.from_linear(
+            base, per_dim_features=[4, 4, 2, 2], alpha=0.65, init_mode="orthogonal", materialize_threshold=16
+        )
+        torch.manual_seed(77)
+        layer_in.prepare_for_task(U_r, d_r, d_tail=d_tail)
+        torch.manual_seed(77)
+        layer_fused.prepare_for_task(U_r, d_r, d_tail=d_tail)
+
+        # Zero-shock holds identically under fused path
+        x_zero = torch.randn(4, 8, d)
+        assert (layer_fused(x_zero) - base(x_zero)).abs().max().item() < 1e-5
+
+        # Perturb gate tensors identically so delta != 0
+        with torch.no_grad():
+            for k in layer_in.quanta_weights:
+                noise = torch.randn_like(layer_in.quanta_weights[k]) * 0.08
+                layer_in.quanta_weights[k].add_(noise)
+                layer_fused.quanta_weights[k].add_(noise)
+
+        x1 = torch.randn(4, 8, d, requires_grad=True)  # M = 32 >= 16 triggers fused path
+        x2 = x1.detach().clone().requires_grad_(True)
+        g_out = torch.randn(4, 8, d)
+
+        y1 = layer_in(x1)
+        y2 = layer_fused(x2)
+        assert (y1 - y2).abs().max().item() < 1e-5
+
+        (y1 * g_out).sum().backward()
+        (y2 * g_out).sum().backward()
+        assert (x1.grad - x2.grad).abs().max().item() < 1e-5
+        for k in layer_in.quanta_weights:
+            ga = layer_in.quanta_weights[k].grad
+            gb = layer_fused.quanta_weights[k].grad
+            rel_err = (ga - gb).norm().item() / ga.norm().clamp_min(1e-8).item()
+            assert rel_err < 1e-5
+
+        # Lossless merge still matches fused forward output identically
+        y_before = layer_fused(x_zero).detach()
+        layer_fused.merge_after_task(U_r, d_r, d_tail=d_tail)
+        y_after = layer_fused(x_zero).detach()
+        assert (y_before - y_after).abs().max().item() < 1e-4

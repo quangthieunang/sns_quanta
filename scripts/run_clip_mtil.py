@@ -220,6 +220,8 @@ def main(args: argparse.Namespace) -> Dict[str, Any]:
         "keep_per_task_checkpoints": cfg["training"].get("keep_per_task_checkpoints", False),
         "min_steps_per_task": None if args.synthetic else cfg["training"].get("min_steps_per_task"),
         "max_steps_per_task": args.max_steps or (None if args.synthetic else cfg["training"].get("max_steps_per_task")),
+        "early_stop_loss": None if args.synthetic else cfg["training"].get("early_stop_loss"),
+        "early_stop_min_steps": int(cfg["training"].get("early_stop_min_steps", 2500)),
     }
 
     trainer = CLIPContinualTrainer(

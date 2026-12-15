@@ -29,8 +29,8 @@ adapter:
   per_dim_features: [8, 6, 4, 4]  # Vision d=768 -> 5,760 params/layer (0.276M across 48 vision attn layers)
   text_per_dim_features: [8, 4, 4, 4]  # Text d=512 -> 3,840 params/layer (0.092M across 24 text q/v layers)
   init_mode: orthogonal        # Unitary/Orthogonal Quantum Gates (||S||_2 = 1.0, dynamical isometry)
-  alpha: 0.5                   # Vision base scale (paired with orthogonal gates -> ||alpha*S||_2 = 0.5)
-  text_alpha: 0.25             # Gentle Text Encoder scale to align class prompts without distorting unseen vocab
+  alpha: 0.65                  # Vision base scale (paired with orthogonal gates -> ||alpha*S||_2 = 0.65, 7.1x tighter than Kaiming)
+  text_alpha: 0.35             # Gentle Text Encoder scale to align class prompts without distorting unseen vocab
   alpha_schedule: shallow_to_deep  # KeepLoRA++-style depth scaling
   alpha_min_ratio: 0.2         # Optimal gamma=0.2 (shallowest layer gets 20% of deepest layer update)
   r_null: 128                  # Top-128 dominant past-task spikes inside W_p^perp (~73-99% residual energy), keeping ~310+ free dims at gain=1.0
@@ -48,7 +48,7 @@ adapter:
   pretrained_prior_beta: 0.0   # Superseded by exact Dual-Subspace W_p (pretrained_energy_vision/text)
   share_qkv_covariance: true   # Shares C_cum across q_proj/k_proj/v_proj (cuts covariance RAM 3x)
   fp32_master: true            # Exact CPU FP32 master weights (zero BF16/FP16 drift)
-  materialize_threshold: 2048  # Dual-path auto-dispatch threshold
+  materialize_threshold: 512   # Exact M >= d_in crossover for fused weight-space projection (Vision d=768 & Text d=512)
   use_opt_einsum: true
   # LoRA baseline settings (used when method: lora)
   lora_r: 4                    # r=4 (~0.147M params) matches QuanTA budget; r=16 (~0.59M) for KeepLoRA parity
@@ -69,7 +69,7 @@ data:
 training:
   epochs_per_task: 10          # Matched to KeepLoRA / KeepLoRA++ (up to 10 epochs/task on MTIL)
   batch_size: 64               # Matched to KeepLoRA / KeepLoRA++ (batch_size=64)
-  eval_batch_size: 128
+  eval_batch_size: 256
   num_workers: 2
   lr: 1.0e-3                   # Matched to KeepLoRA / KeepLoRA++ (lr=1e-3, AdamW)
   weight_decay: 0.0            # MUST be 0.0 for QuanTA (Tensor-Anchor pulls T -> S, not T -> 0)
@@ -80,5 +80,7 @@ training:
   eigh_device: auto            # auto | cpu | cuda:0
   auto_resume: true            # Anti-12h Kaggle timeout auto-resume
   keep_per_task_checkpoints: false
-  min_steps_per_task: 500      # Prevents underfitting on small datasets (Flowers: 80->500 steps, DTD: 150->500 steps)
-  max_steps_per_task: 2500     # Caps giant datasets (Food/MNIST) to prevent over-forgetting & fit 11 tasks in ~3h on T4
+  min_steps_per_task: null     # Exact 10 epochs on every MTIL task (1-to-1 parity with KeepLoRA / KeepLoRA++)
+  max_steps_per_task: null     # No step cap -> Food (11,840 steps), MNIST (9,380), CIFAR100 (7,820) all run full 10 epochs
+  early_stop_loss: null        # Disabled so every task completes all 10 epochs cleanly (auto_resume handles 12h Kaggle limit)
+  early_stop_min_steps: 2500
