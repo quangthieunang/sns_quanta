@@ -401,10 +401,21 @@ def infer_shared_input_group(module_name: str) -> str:
     return module_name
 
 
+_BLOCK_IDX_RE = re.compile(r"(?:^|\.)(?:layers|blocks|resblocks|h)\.(\d+)(?:\.|$)")
+
+
+def extract_block_index(module_name: str) -> Optional[int]:
+    """Extract Transformer block index from module path (e.g. `...layers.7.self_attn.q_proj` -> 7)."""
+    m = _BLOCK_IDX_RE.search(module_name)
+    return int(m.group(1)) if m is not None else None
+
+
 def _matches_target(
     name: str,
     target_modules: Union[Sequence[str], str],
     prefix_filter: Optional[Union[str, Sequence[str]]] = None,
+    min_layer_idx: Optional[int] = None,
+    max_layer_idx: Optional[int] = None,
 ) -> bool:
     if prefix_filter:
         prefixes = [prefix_filter] if isinstance(prefix_filter, str) else list(prefix_filter)
@@ -413,6 +424,14 @@ def _matches_target(
             for p in prefixes
         ):
             return False
+
+    if min_layer_idx is not None or max_layer_idx is not None:
+        blk = extract_block_index(name)
+        if blk is not None:
+            if min_layer_idx is not None and blk < int(min_layer_idx):
+                return False
+            if max_layer_idx is not None and blk > int(max_layer_idx):
+                return False
 
     if isinstance(target_modules, str):
         return re.fullmatch(target_modules, name) is not None
@@ -457,9 +476,13 @@ def inject_adapters(
     share_qkv_covariance: bool = True,
     fp32_master: bool = True,
     materialize_threshold: int = 2048,
+    dense_projector_max_dim: int = 1024,
     use_opt_einsum: bool = True,
     decompose_openai_mha: bool = True,
     freeze_base: bool = True,
+    min_layer_idx: Optional[int] = None,
+    max_layer_idx: Optional[int] = None,
+    proj_alpha_scale: Optional[Dict[str, float]] = None,
 ) -> Dict[str, Union[SNSQuanTALinear, LoRALinear]]:
     """
     Freeze all base weights and inject SNS-QuanTA, Vanilla QuanTA, or LoRA into target layers.
@@ -502,7 +525,13 @@ def inject_adapters(
     matched_names: List[str] = []
     for name, module in model.named_modules():
         if isinstance(module, nn.Linear) and not isinstance(module, (SNSQuanTALinear, LoRALinear)):
-            if _matches_target(name, target_modules, prefix_filter=prefix_filter):
+            if _matches_target(
+                name,
+                target_modules,
+                prefix_filter=prefix_filter,
+                min_layer_idx=min_layer_idx,
+                max_layer_idx=max_layer_idx,
+            ):
                 matched_names.append(name)
 
     if not matched_names:
@@ -511,11 +540,24 @@ def inject_adapters(
         ][:10]
         raise ValueError(
             f"No nn.Linear modules matched target_modules={target_modules!r} "
-            f"with prefix_filter={prefix_filter!r}. Sample nn.Linear names: {sample_linears}"
+            f"with prefix_filter={prefix_filter!r}, min_layer_idx={min_layer_idx!r}. "
+            f"Sample nn.Linear names: {sample_linears}"
         )
 
     injected: Dict[str, Union[SNSQuanTALinear, LoRALinear]] = {}
     total_layers = len(matched_names)
+
+    # Block-aligned depth indexing (matches KeepLoRA++ Eq. 9: q/k/v/out inside the same
+    # Transformer block receive the exact same depth-scaled alpha_l).
+    parsed_blocks = [extract_block_index(n) for n in matched_names]
+    use_block_depth = all(b is not None for b in parsed_blocks)
+    if use_block_depth:
+        blk_min = min(b for b in parsed_blocks if b is not None)
+        blk_max = max(b for b in parsed_blocks if b is not None)
+        depth_total = (blk_max - blk_min) + 1
+    else:
+        blk_min = 0
+        depth_total = total_layers
 
     for idx, name in enumerate(matched_names):
         parent_name = ".".join(name.split(".")[:-1])
@@ -523,13 +565,16 @@ def inject_adapters(
         parent = model.get_submodule(parent_name) if parent_name else model
         old_linear = getattr(parent, child_name)
 
+        depth_idx = (parsed_blocks[idx] - blk_min) if use_block_depth else idx  # type: ignore[operator]
+        proj_mult = float(proj_alpha_scale.get(child_name, 1.0)) if proj_alpha_scale else 1.0
+
         layer_alpha = _compute_layer_alpha(
             base_alpha=alpha,
-            layer_idx=idx,
-            total_layers=total_layers,
+            layer_idx=depth_idx,
+            total_layers=depth_total,
             alpha_schedule=alpha_schedule,
             alpha_min_ratio=alpha_min_ratio,
-        )
+        ) * proj_mult
 
         if method in ("sns_quanta", "vanilla_quanta"):
             layer_pdf = (
@@ -549,6 +594,7 @@ def inject_adapters(
                 shared_input_group=shared_group,
                 fp32_master=fp32_master,
                 materialize_threshold=materialize_threshold,
+                dense_projector_max_dim=dense_projector_max_dim,
                 use_opt_einsum=use_opt_einsum,
                 init_mode=init_mode,
                 merge_denoising_energy=merge_denoising_energy,
@@ -567,11 +613,11 @@ def inject_adapters(
             )
             eff_lora_alpha = _compute_layer_alpha(
                 base_alpha=lora_alpha,
-                layer_idx=idx,
-                total_layers=total_layers,
+                layer_idx=depth_idx,
+                total_layers=depth_total,
                 alpha_schedule=alpha_schedule,
                 alpha_min_ratio=alpha_min_ratio,
-            )
+            ) * proj_mult
             new_layer = LoRALinear.from_linear(
                 old_linear,
                 r=lora_r,
@@ -630,24 +676,56 @@ def get_adapter_layers(model: nn.Module) -> Dict[str, Union[SNSQuanTALinear, LoR
     }
 
 
-def compute_total_tensor_anchor_loss(model: nn.Module, mu: float) -> torch.Tensor:
+def compute_total_tensor_anchor_loss(
+    model: nn.Module,
+    mu: float,
+    layers: Optional[Iterable[SNSQuanTALinear]] = None,
+) -> torch.Tensor:
     """
     Compute Pillar 3 Tensor-Anchor Regularization across all SNSQuanTALinear layers:
         L_anchor = (mu / 2) * sum_{l in A} sum_a || T_{t,l}^{(a)} - S_{t,l}^{(a)} ||_F^2
+
+    Vectorized per device via `torch._foreach_sub` + flat dot reduction (eliminates ~1,700
+    small CUDA kernel launches and `named_modules()` traversal per step while remaining
+    100% NaN-free at initialization where T == S).
     """
-    layers = get_sns_quanta_layers(model)
-    if mu <= 0.0 or not layers:
+    layer_list = list(layers) if layers is not None else list(get_sns_quanta_layers(model).values())
+    if mu <= 0.0 or not layer_list:
+        device = next(model.parameters()).device
+        return torch.zeros((), dtype=torch.float32, device=device)
+
+    params_by_dev: Dict[torch.device, List[torch.Tensor]] = {}
+    anchors_by_dev: Dict[torch.device, List[torch.Tensor]] = {}
+    for layer in layer_list:
+        if layer.is_merged:
+            continue
+        for key in layer._gate_keys:
+            param = layer.quanta_weights[key]
+            anchor = getattr(layer, f"anchor_{key}")
+            p_f32 = param if param.dtype == torch.float32 else param.float()
+            a_f32 = anchor if anchor.dtype == torch.float32 else anchor.float()
+            dev = p_f32.device
+            if dev not in params_by_dev:
+                params_by_dev[dev] = []
+                anchors_by_dev[dev] = []
+            params_by_dev[dev].append(p_f32)
+            anchors_by_dev[dev].append(a_f32)
+
+    if not params_by_dev:
         device = next(model.parameters()).device
         return torch.zeros((), dtype=torch.float32, device=device)
 
     total: Optional[torch.Tensor] = None
-    for layer in layers.values():
-        layer_loss = layer.tensor_anchor_loss()
+    for dev, p_list in params_by_dev.items():
+        a_list = anchors_by_dev[dev]
+        diffs = torch._foreach_sub(p_list, a_list)
+        flat = torch.cat([d.reshape(-1) for d in diffs])
+        dev_loss = 0.5 * torch.sum(flat * flat)
         if total is None:
-            total = layer_loss
+            total = dev_loss
         else:
             # Handle multi-GPU sharded LLaVA (T4x2): accumulate onto first adapter's device
-            total = total + layer_loss.to(device=total.device)
+            total = total + dev_loss.to(device=total.device)
     assert total is not None
     return float(mu) * total
 

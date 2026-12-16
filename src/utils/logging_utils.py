@@ -47,20 +47,28 @@ class ExperimentLogger:
     Manages output directory and automatically writes JSON, CSV, and Markdown summaries.
     """
 
-    def __init__(self, output_dir: str, experiment_name: str = "run"):
+    def __init__(self, output_dir: str, experiment_name: str = "run", enabled: bool = True):
         self.output_dir = Path(output_dir)
-        self.output_dir.mkdir(parents=True, exist_ok=True)
+        self.enabled = bool(enabled)
+        if self.enabled:
+            self.output_dir.mkdir(parents=True, exist_ok=True)
         self.experiment_name = experiment_name
-        self.logger = setup_console_logger(
-            name=f"sns_quanta.{experiment_name}",
-            log_file=str(self.output_dir / f"{experiment_name}.log"),
+        self.logger = (
+            setup_console_logger(
+                name=f"sns_quanta.{experiment_name}",
+                log_file=str(self.output_dir / f"{experiment_name}.log"),
+            )
+            if self.enabled
+            else None
         )
 
     def info(self, msg: str) -> None:
-        self.logger.info(msg)
+        if self.enabled and self.logger is not None:
+            self.logger.info(msg)
 
     def warning(self, msg: str) -> None:
-        self.logger.warning(msg)
+        if self.enabled and self.logger is not None:
+            self.logger.warning(msg)
 
     def save_json(self, data: Dict[str, Any], filename: str = "results.json") -> Path:
         path = self.output_dir / filename
@@ -103,6 +111,7 @@ class ExperimentLogger:
         task_logs: List[Dict[str, Any]],
         metadata: Optional[Dict[str, Any]] = None,
         prefix: str = "cl_results",
+        zero_shot_scores: Optional[Sequence[float]] = None,
     ) -> Dict[str, str]:
         """
         Export complete Continual Learning benchmark report to JSON, CSV, and Markdown.
@@ -113,13 +122,15 @@ class ExperimentLogger:
             "timestamp": timestamp,
             "metadata": metadata or {},
             "task_names": list(task_names),
+            "zero_shot_scores": [float(v) for v in zero_shot_scores] if zero_shot_scores is not None else None,
             "accuracy_matrix": acc_matrix,
             "cl_metrics": cl_metrics,
             "task_logs": task_logs,
         }
         json_path = self.save_json(payload, f"{prefix}.json")
 
-        # Save TxT accuracy matrix as CSV
+        # Save TxT accuracy matrix as CSV (with optional Zero-Shot baseline row kept strictly separate
+        # if callers parse TxT rows directly; keep matrix_csv purely T rows for backward compatibility)
         matrix_rows: List[Dict[str, Any]] = []
         for i, row in enumerate(acc_matrix):
             entry: Dict[str, Any] = {"after_task": task_names[i]}
@@ -144,7 +155,19 @@ class ExperimentLogger:
         md_sections.append("\n## Summary Metrics\n")
         summary_headers = ["Metric", "Value"]
         summary_rows = []
-        for k in ["Transfer", "Average", "PostAverage", "Last", "BWT", "Forgetting", "Mean_Effective_Rank", "Peak_VRAM_MB", "Mean_Step_Ms"]:
+        for k in [
+            "ZeroShot_Avg",
+            "Transfer",
+            "Average",
+            "PostAverage",
+            "Last",
+            "BWT",
+            "Forgetting",
+            "Mean_Effective_Rank",
+            "Mean_Energy_Leakage",
+            "Peak_VRAM_MB",
+            "Mean_Step_Ms",
+        ]:
             if k in cl_metrics and cl_metrics[k] is not None:
                 val = cl_metrics[k]
                 summary_rows.append([k, f"{val:.4f}" if isinstance(val, float) else str(val)])
@@ -153,13 +176,27 @@ class ExperimentLogger:
         md_sections.append("\n## Accuracy Matrix ($T \\times T$)\n")
         mat_headers = ["After Task \\ Eval Task"] + list(task_names)
         mat_md_rows = []
+        if zero_shot_scores is not None and len(zero_shot_scores) == len(task_names):
+            mat_md_rows.append(["Zero-Shot (Task 0)"] + [f"{float(v):.2f}" for v in zero_shot_scores])
         for i, row in enumerate(acc_matrix):
             mat_md_rows.append([task_names[i]] + [f"{v:.2f}" for v in row])
         md_sections.append(format_markdown_table(mat_headers, mat_md_rows))
 
         if task_logs:
             md_sections.append("\n## Per-Task Training & Diagnostic Stats\n")
-            keys = ["task_name", "train_loss", "eval_self", "effective_rank", "step_ms", "peak_vram_mb", "duration_sec"]
+            keys = [
+                "task_name",
+                "steps",
+                "train_loss",
+                "anchor_loss",
+                "text_anchor_loss",
+                "eval_self",
+                "effective_rank",
+                "energy_leakage",
+                "step_ms",
+                "peak_vram_mb",
+                "duration_sec",
+            ]
             avail_keys = [k for k in keys if any(k in d for d in task_logs)]
             diag_rows = []
             for d in task_logs:

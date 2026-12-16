@@ -32,6 +32,17 @@ class HardwareConfig:
     use_grad_scaler: bool
     is_kaggle: bool
     recommended_eigh_device: str
+    rank: int = 0
+    local_rank: int = 0
+    world_size: int = 1
+
+    @property
+    def is_distributed(self) -> bool:
+        return self.world_size > 1
+
+    @property
+    def is_main_process(self) -> bool:
+        return self.rank == 0
 
     @property
     def torch_device(self) -> torch.device:
@@ -183,6 +194,47 @@ def get_peak_vram_mb() -> float:
         torch.cuda.max_memory_allocated(i) for i in range(torch.cuda.device_count())
     )
     return round(total_bytes / (1024**2), 2)
+
+
+def init_distributed_if_needed(hw: HardwareConfig) -> HardwareConfig:
+    """
+    Initialize PyTorch Distributed (DDP) automatically when launched via `torchrun`
+    (e.g., `torchrun --standalone --nproc_per_node=2 scripts/run_clip_mtil.py ...` on Kaggle 2x T4).
+
+    When running single-process (default `python ...`), returns `hw` unchanged with `world_size=1`.
+    """
+    world_size = int(os.environ.get("WORLD_SIZE", "1"))
+    if world_size <= 1:
+        return hw
+
+    import torch.distributed as dist
+
+    rank = int(os.environ.get("RANK", "0"))
+    local_rank = int(os.environ.get("LOCAL_RANK", str(rank)))
+    use_cuda = torch.cuda.is_available() and hw.device.startswith("cuda")
+    backend = "nccl" if use_cuda else "gloo"
+
+    if use_cuda:
+        torch.cuda.set_device(local_rank)
+        hw.device = f"cuda:{local_rank}"
+        if hw.recommended_eigh_device.startswith("cuda"):
+            hw.recommended_eigh_device = f"cuda:{local_rank}"
+
+    if not dist.is_initialized():
+        dist.init_process_group(backend=backend, rank=rank, world_size=world_size)
+
+    hw.rank = rank
+    hw.local_rank = local_rank
+    hw.world_size = world_size
+    return hw
+
+
+def destroy_distributed_if_needed() -> None:
+    """Cleanly destroy active PyTorch distributed process group if initialized."""
+    import torch.distributed as dist
+
+    if dist.is_available() and dist.is_initialized():
+        dist.destroy_process_group()
 
 
 def cleanup_cuda() -> None:

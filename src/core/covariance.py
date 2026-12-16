@@ -342,17 +342,26 @@ class SharedCovarianceRegistry:
         top_energy = float(sigma_r.sum().item())
         energy_ratio = top_energy / max(total_energy, 1e-12)
         d_tail = 0.0
+        tail_energy = max(0.0, total_energy - top_energy)
         if self.tail_floor_damping and self.projection_mode == "soft" and r < d_in and lambda_eff > 0.0:
-            tail_energy = max(0.0, total_energy - top_energy)
             sigma_tail = tail_energy / float(d_in - r)
             d_tail = float(sigma_tail / (sigma_tail + lambda_eff))
+
+        g_r = 1.0 - d_r
+        g_tail = 1.0 - d_tail
+        leak_energy = float((sigma_r * g_r.pow(2)).sum().item()) + tail_energy * (g_tail * g_tail)
+        energy_leakage_ratio = leak_energy / max(total_energy, 1e-12)
+        free_dims_gt05 = int((g_r > 0.5).sum().item()) + ((d_in - r) if g_tail > 0.5 else 0)
 
         diagnostics = {
             "active": True,
             "r": r,
+            "full_spectrum": bool(r >= d_in),
             "lambda_eff": lambda_eff,
             "trace": total_energy,
             "top_energy_ratio": energy_ratio,
+            "energy_leakage_ratio": energy_leakage_ratio,
+            "free_dims_gt05": free_dims_gt05,
             "d_tail": d_tail,
             "sigma_max": float(sigma_r[0].item()),
             "sigma_min_r": float(sigma_r[-1].item()),
@@ -451,14 +460,20 @@ class SharedCovarianceRegistry:
 
         top_res_energy = float(sigma_res.sum().item())
         d_tail = 0.0
+        tail_e = max(0.0, res_total_energy - top_res_energy)
         if self.tail_floor_damping and self.projection_mode == "soft" and r_res < d_res and lambda_eff > 0.0:
-            tail_e = max(0.0, res_total_energy - top_res_energy)
             sigma_tail = tail_e / float(d_res - r_res)
             d_tail = float(sigma_tail / (sigma_tail + lambda_eff))
 
         # Combine mutually orthogonal bases: U_uni = [W_p, V_res], d_uni = [1_p, d_res]
         U_uni = torch.cat([w_p, V_res], dim=1).contiguous()
         d_uni = torch.cat([torch.ones(p, dtype=torch.float32), d_res_vec], dim=0).contiguous()
+
+        g_res = 1.0 - d_res_vec
+        g_tail = 1.0 - d_tail
+        leak_e = float((sigma_res * g_res.pow(2)).sum().item()) + tail_e * (g_tail * g_tail)
+        energy_leakage_ratio = leak_e / max(res_total_energy, 1e-12)
+        free_dims_gt05 = int((g_res > 0.5).sum().item()) + ((d_res - r_res) if g_tail > 0.5 else 0)
 
         res_energy_ratio = top_res_energy / max(res_total_energy, 1e-12)
         diagnostics = {
@@ -467,9 +482,12 @@ class SharedCovarianceRegistry:
             "p_pretrained": p,
             "r_res": r_res,
             "r": p + r_res,
+            "full_spectrum": bool(r_res >= d_res),
             "lambda_eff": lambda_eff,
             "trace": res_total_energy,
             "top_energy_ratio": res_energy_ratio,
+            "energy_leakage_ratio": energy_leakage_ratio,
+            "free_dims_gt05": free_dims_gt05,
             "d_tail": d_tail,
             "sigma_max": float(sigma_res[0].item()) if r_res > 0 else 0.0,
             "sigma_min_r": float(sigma_res[-1].item()) if r_res > 0 else 0.0,

@@ -29,7 +29,12 @@ from scripts.run_phase0_sanity import SyntheticDualEncoder, _build_synthetic_tex
 from src.core.injector import inject_adapters
 from src.data.mtil_datasets import MTILTaskData, SyntheticMTILDataset, build_mtil_tasks
 from src.engine.trainer_clip import CLIPContinualTrainer
-from src.utils.hardware import detect_hardware, seed_everything
+from src.utils.hardware import (
+    destroy_distributed_if_needed,
+    detect_hardware,
+    init_distributed_if_needed,
+    seed_everything,
+)
 from src.utils.logging_utils import ExperimentLogger
 
 
@@ -83,100 +88,85 @@ def main(args: argparse.Namespace) -> Dict[str, Any]:
     order = args.order or cfg["data"]["order"]
     precision = args.precision or cfg.get("precision", "auto")
     hw = detect_hardware(precision_override=precision)
+    hw = init_distributed_if_needed(hw)
 
     out_dir = args.output_dir or str(Path(cfg.get("output_dir", "./outputs/clip_mtil")) / f"{method}_{order}_s{seed}")
-    logger = ExperimentLogger(out_dir, experiment_name=f"clip_mtil_{method}_{order}")
+    logger = ExperimentLogger(out_dir, experiment_name=f"clip_mtil_{method}_{order}", enabled=hw.is_main_process)
     logger.info(f"Hardware config: {hw.to_dict()}")
 
-    if args.synthetic:
-        task_names = args.tasks or ["Synth1", "Synth2", "Synth3"]
-        tasks = [
-            MTILTaskData(
-                name=tname,
-                train_dataset=SyntheticMTILDataset(num_samples=64, num_classes=5, image_size=32, seed=seed, task_offset=i),
-                test_dataset=SyntheticMTILDataset(num_samples=32, num_classes=5, image_size=32, seed=seed + 100, task_offset=i),
-                class_names=[f"cls_{c}" for c in range(5)],
-                templates=["{}"],
-            )
-            for i, tname in enumerate(task_names)
-        ]
-        model = SyntheticDualEncoder(hidden_dim=64, num_layers=2, image_size=32).to(hw.torch_device)
-        processor = None
-        text_fn = _build_synthetic_text_fn(64, seed)
-        prefix_filter = "vision_model"
-        per_dim = [4, 4, 2, 2]
-        r_null = min(16, args.r_null or 16)
-    else:
-        tasks = build_mtil_tasks(
-            order=order,
-            data_root=args.data_root or cfg["data"]["data_root"],
-            kaggle_input_map=cfg["data"].get("kaggle_input_map"),
-            subset_tasks=args.tasks or cfg["data"].get("subset_tasks"),
-            image_size=cfg["data"].get("image_size", 224),
-            download=cfg["data"].get("download", True),
-            max_train_samples=args.max_train_samples or cfg["data"].get("max_train_samples"),
-            max_test_samples=args.max_test_samples or cfg["data"].get("max_test_samples"),
-            seed=seed,
-        )
-        model, processor, prefix_filter = load_clip_backbone(cfg, hw)
-        text_fn = None
-        per_dim = cfg["adapter"]["per_dim_features"]
-        r_null = args.r_null if args.r_null is not None else cfg["adapter"]["r_null"]
+    try:
+        if args.synthetic:
+            task_names = args.tasks or ["Synth1", "Synth2", "Synth3"]
+            tasks = [
+                MTILTaskData(
+                    name=tname,
+                    train_dataset=SyntheticMTILDataset(num_samples=64, num_classes=5, image_size=32, seed=seed, task_offset=i),
+                    test_dataset=SyntheticMTILDataset(num_samples=32, num_classes=5, image_size=32, seed=seed + 100, task_offset=i),
+                    class_names=[f"cls_{c}" for c in range(5)],
+                    templates=["{}"],
+                )
+                for i, tname in enumerate(task_names)
+            ]
+            model = SyntheticDualEncoder(hidden_dim=64, num_layers=2, image_size=32).to(hw.torch_device)
+            processor = None
+            text_fn = _build_synthetic_text_fn(64, seed)
+            prefix_filter = "vision_model"
+            per_dim = [4, 4, 2, 2]
+            r_null = min(16, args.r_null or 16)
+        else:
+            # Under DDP, let rank 0 download/prepare datasets & HF backbone first to avoid disk races
+            def _load_data_and_model(allow_download: bool):
+                tks = build_mtil_tasks(
+                    order=order,
+                    data_root=args.data_root or cfg["data"]["data_root"],
+                    kaggle_input_map=cfg["data"].get("kaggle_input_map"),
+                    subset_tasks=args.tasks or cfg["data"].get("subset_tasks"),
+                    image_size=cfg["data"].get("image_size", 224),
+                    download=allow_download,
+                    max_train_samples=args.max_train_samples or cfg["data"].get("max_train_samples"),
+                    max_test_samples=args.max_test_samples or cfg["data"].get("max_test_samples"),
+                    seed=seed,
+                )
+                mdl, proc, pfx = load_clip_backbone(cfg, hw)
+                return tks, mdl, proc, pfx
 
-    damping_lambda = args.damping_lambda if args.damping_lambda is not None else cfg["adapter"]["damping_lambda"]
-    anchor_mu = args.anchor_mu if args.anchor_mu is not None else cfg["adapter"]["anchor_mu"]
-    lora_r = args.lora_r if args.lora_r is not None else cfg["adapter"].get("lora_r", 4)
-    lora_alpha = args.lora_alpha if args.lora_alpha is not None else cfg["adapter"].get("lora_alpha", float(lora_r * 2))
-    alpha_schedule = cfg["adapter"].get("alpha_schedule", "uniform")
-    alpha_min_ratio = float(cfg["adapter"].get("alpha_min_ratio", 0.5))
-    init_mode = str(cfg["adapter"].get("init_mode", "kaiming"))
-    merge_denoising_energy = float(cfg["adapter"].get("merge_denoising_energy", 1.0))
+            if hw.is_distributed:
+                import torch.distributed as dist
 
-    inject_adapters(
-        model=model,
-        method=method,
-        target_modules=cfg["model"]["target_modules"],
-        prefix_filter=prefix_filter,
-        per_dim_features=per_dim,
-        alpha=cfg["adapter"].get("alpha", 1.0),
-        alpha_schedule=alpha_schedule,
-        alpha_min_ratio=alpha_min_ratio,
-        r_null=r_null,
-        damping_lambda=damping_lambda,
-        quanta_dropout=cfg["adapter"].get("quanta_dropout", 0.0),
-        init_mode=init_mode,
-        merge_denoising_energy=merge_denoising_energy,
-        lora_r=lora_r,
-        lora_alpha=lora_alpha,
-        lora_dropout=cfg["adapter"].get("lora_dropout", 0.0),
-        share_qkv_covariance=cfg["adapter"].get("share_qkv_covariance", True),
-        fp32_master=cfg["adapter"].get("fp32_master", True),
-        materialize_threshold=cfg["adapter"].get("materialize_threshold", 2048),
-        use_opt_einsum=cfg["adapter"].get("use_opt_einsum", True),
-        freeze_base=True,
-    )
+                if hw.is_main_process:
+                    tasks, model, processor, prefix_filter = _load_data_and_model(cfg["data"].get("download", True))
+                dist.barrier()
+                if not hw.is_main_process:
+                    tasks, model, processor, prefix_filter = _load_data_and_model(cfg["data"].get("download", True))
+                dist.barrier()
+            else:
+                tasks, model, processor, prefix_filter = _load_data_and_model(cfg["data"].get("download", True))
 
-    # Optional Phase 2 Dual-Encoder adaptation: lightweight Text Encoder adapters
-    adapt_text = (not args.synthetic) and bool(cfg["model"].get("adapt_text_encoder", False))
-    if adapt_text:
-        text_prefix = cfg["model"].get(
-            "text_prefix_filter",
-            "text_model" if cfg["model"].get("backend", "huggingface").lower() == "huggingface" else "transformer",
-        )
-        text_targets = cfg["model"].get("text_target_modules", ["q_proj", "v_proj"])
-        text_per_dim = cfg["adapter"].get("text_per_dim_features", None)
-        text_alpha = float(cfg["adapter"].get("text_alpha", 0.25))
-        text_r_null = int(cfg["adapter"].get("text_r_null", 512))
+            text_fn = None
+            per_dim = cfg["adapter"]["per_dim_features"]
+            r_null = args.r_null if args.r_null is not None else cfg["adapter"]["r_null"]
+
+        damping_lambda = args.damping_lambda if args.damping_lambda is not None else cfg["adapter"]["damping_lambda"]
+        anchor_mu = args.anchor_mu if args.anchor_mu is not None else cfg["adapter"]["anchor_mu"]
+        lora_r = args.lora_r if args.lora_r is not None else cfg["adapter"].get("lora_r", 4)
+        lora_alpha = args.lora_alpha if args.lora_alpha is not None else cfg["adapter"].get("lora_alpha", float(lora_r * 2))
+        alpha_schedule = cfg["adapter"].get("alpha_schedule", "uniform")
+        alpha_min_ratio = float(cfg["adapter"].get("alpha_min_ratio", 0.5))
+        init_mode = str(cfg["adapter"].get("init_mode", "kaiming"))
+        merge_denoising_energy = float(cfg["adapter"].get("merge_denoising_energy", 1.0))
+        dense_projector_max_dim = int(cfg["adapter"].get("dense_projector_max_dim", 1024))
+        proj_alpha_scale = cfg["adapter"].get("proj_alpha_scale", None)
+
         inject_adapters(
             model=model,
             method=method,
-            target_modules=text_targets,
-            prefix_filter=text_prefix,
-            per_dim_features=text_per_dim,
-            alpha=text_alpha,
+            target_modules=cfg["model"]["target_modules"],
+            prefix_filter=prefix_filter,
+            per_dim_features=per_dim,
+            alpha=cfg["adapter"].get("alpha", 1.0),
             alpha_schedule=alpha_schedule,
             alpha_min_ratio=alpha_min_ratio,
-            r_null=text_r_null,
+            r_null=r_null,
             damping_lambda=damping_lambda,
             quanta_dropout=cfg["adapter"].get("quanta_dropout", 0.0),
             init_mode=init_mode,
@@ -187,54 +177,109 @@ def main(args: argparse.Namespace) -> Dict[str, Any]:
             share_qkv_covariance=cfg["adapter"].get("share_qkv_covariance", True),
             fp32_master=cfg["adapter"].get("fp32_master", True),
             materialize_threshold=cfg["adapter"].get("materialize_threshold", 2048),
+            dense_projector_max_dim=dense_projector_max_dim,
             use_opt_einsum=cfg["adapter"].get("use_opt_einsum", True),
-            freeze_base=False,
+            freeze_base=True,
+            min_layer_idx=cfg["model"].get("vision_min_layer_idx", None),
+            proj_alpha_scale=proj_alpha_scale,
         )
 
-    eigh_dev = cfg["training"].get("eigh_device", "auto")
-    if eigh_dev == "auto":
-        eigh_dev = hw.recommended_eigh_device
+        # Optional Phase 2 Dual-Encoder adaptation: protected deep Text Encoder adapters
+        adapt_text = (not args.synthetic) and bool(cfg["model"].get("adapt_text_encoder", False))
+        if adapt_text:
+            text_prefix = cfg["model"].get(
+                "text_prefix_filter",
+                "text_model" if cfg["model"].get("backend", "huggingface").lower() == "huggingface" else "transformer",
+            )
+            text_targets = cfg["model"].get("text_target_modules", ["q_proj", "v_proj"])
+            text_min_layer_idx = cfg["model"].get("text_min_layer_idx", None)
+            text_per_dim = cfg["adapter"].get("text_per_dim_features", None)
+            text_alpha = float(cfg["adapter"].get("text_alpha", 0.15))
+            text_r_null = int(cfg["adapter"].get("text_r_null", 512))
+            inject_adapters(
+                model=model,
+                method=method,
+                target_modules=text_targets,
+                prefix_filter=text_prefix,
+                per_dim_features=text_per_dim,
+                alpha=text_alpha,
+                alpha_schedule=alpha_schedule,
+                alpha_min_ratio=alpha_min_ratio,
+                r_null=text_r_null,
+                damping_lambda=damping_lambda,
+                quanta_dropout=cfg["adapter"].get("quanta_dropout", 0.0),
+                init_mode=init_mode,
+                merge_denoising_energy=merge_denoising_energy,
+                lora_r=lora_r,
+                lora_alpha=lora_alpha,
+                lora_dropout=cfg["adapter"].get("lora_dropout", 0.0),
+                share_qkv_covariance=cfg["adapter"].get("share_qkv_covariance", True),
+                fp32_master=cfg["adapter"].get("fp32_master", True),
+                materialize_threshold=cfg["adapter"].get("materialize_threshold", 2048),
+                dense_projector_max_dim=dense_projector_max_dim,
+                use_opt_einsum=cfg["adapter"].get("use_opt_einsum", True),
+                freeze_base=False,
+                min_layer_idx=text_min_layer_idx,
+            )
 
-    train_cfg = {
-        "method": method,
-        "anchor_mu": anchor_mu,
-        "lr": args.lr if args.lr is not None else cfg["training"]["lr"],
-        "weight_decay": cfg["training"].get("weight_decay", 0.0),
-        "epochs_per_task": args.epochs if args.epochs is not None else cfg["training"]["epochs_per_task"],
-        "batch_size": 16 if args.synthetic else cfg["training"]["batch_size"],
-        "eval_batch_size": 32 if args.synthetic else cfg["training"]["eval_batch_size"],
-        "num_workers": 0 if args.synthetic else cfg["training"]["num_workers"],
-        "warmup_ratio": cfg["training"].get("warmup_ratio", 0.05),
-        "max_grad_norm": cfg["training"].get("max_grad_norm", 1.0),
-        "cov_max_samples": 64 if args.synthetic else cfg["training"].get("cov_max_samples", 2048),
-        "cov_eps": cfg["training"].get("cov_eps", 1e-6),
-        "trace_normalize": cfg["adapter"].get("trace_normalize", True),
-        "projection_mode": args.projection_mode or cfg["adapter"].get("projection_mode", "soft"),
-        "time_scaling": cfg["adapter"].get("time_scaling", "none"),
-        "tail_floor_damping": cfg["adapter"].get("tail_floor_damping", False),
-        "pretrained_energy_vision": 0.0 if args.synthetic else cfg["adapter"].get("pretrained_energy_vision", 0.0),
-        "pretrained_energy_text": 0.0 if args.synthetic else cfg["adapter"].get("pretrained_energy_text", 0.0),
-        "pretrained_prior_beta": cfg["adapter"].get("pretrained_prior_beta", 0.0),
-        "eigh_device": eigh_dev,
-        "seed": seed,
-        "keep_per_task_checkpoints": cfg["training"].get("keep_per_task_checkpoints", False),
-        "min_steps_per_task": None if args.synthetic else cfg["training"].get("min_steps_per_task"),
-        "max_steps_per_task": args.max_steps or (None if args.synthetic else cfg["training"].get("max_steps_per_task")),
-        "early_stop_loss": None if args.synthetic else cfg["training"].get("early_stop_loss"),
-        "early_stop_min_steps": int(cfg["training"].get("early_stop_min_steps", 2500)),
-    }
+        eigh_dev = cfg["training"].get("eigh_device", "auto")
+        if eigh_dev == "auto":
+            eigh_dev = hw.recommended_eigh_device
+        elif eigh_dev.startswith("cuda") and hw.is_distributed:
+            eigh_dev = hw.device
 
-    trainer = CLIPContinualTrainer(
-        model=model,
-        tasks=tasks,
-        hw=hw,
-        config=train_cfg,
-        logger=logger,
-        text_encoder_fn=text_fn,
-        processor=processor,
-    )
-    auto_resume = (not args.no_resume) and bool(cfg["training"].get("auto_resume", True))
-    return trainer.run(auto_resume=auto_resume)
+        text_anchor_gamma = (
+            args.text_anchor_gamma
+            if args.text_anchor_gamma is not None
+            else float(cfg["adapter"].get("text_anchor_gamma", 0.0))
+        )
+        time_scaling = args.time_scaling or cfg["adapter"].get("time_scaling", "none")
+
+        train_cfg = {
+            "method": method,
+            "anchor_mu": anchor_mu,
+            "text_anchor_gamma": 0.0 if args.synthetic else text_anchor_gamma,
+            "eval_zero_shot": bool(cfg["training"].get("eval_zero_shot", True)),
+            "cache_frozen_text_layers": bool(cfg["training"].get("cache_frozen_text_layers", True)),
+            "lr": args.lr if args.lr is not None else cfg["training"]["lr"],
+            "weight_decay": cfg["training"].get("weight_decay", 0.0),
+            "epochs_per_task": args.epochs if args.epochs is not None else cfg["training"]["epochs_per_task"],
+            "batch_size": 16 if args.synthetic else cfg["training"]["batch_size"],
+            "eval_batch_size": 32 if args.synthetic else cfg["training"]["eval_batch_size"],
+            "num_workers": 0 if args.synthetic else cfg["training"]["num_workers"],
+            "warmup_ratio": cfg["training"].get("warmup_ratio", 0.05),
+            "max_grad_norm": cfg["training"].get("max_grad_norm", 1.0),
+            "cov_max_samples": 64 if args.synthetic else cfg["training"].get("cov_max_samples", 2048),
+            "cov_eps": cfg["training"].get("cov_eps", 1e-6),
+            "trace_normalize": cfg["adapter"].get("trace_normalize", True),
+            "projection_mode": args.projection_mode or cfg["adapter"].get("projection_mode", "soft"),
+            "time_scaling": time_scaling,
+            "tail_floor_damping": cfg["adapter"].get("tail_floor_damping", False),
+            "pretrained_energy_vision": 0.0 if args.synthetic else cfg["adapter"].get("pretrained_energy_vision", 0.0),
+            "pretrained_energy_text": 0.0 if args.synthetic else cfg["adapter"].get("pretrained_energy_text", 0.0),
+            "pretrained_prior_beta": cfg["adapter"].get("pretrained_prior_beta", 0.0),
+            "eigh_device": eigh_dev,
+            "seed": seed,
+            "keep_per_task_checkpoints": cfg["training"].get("keep_per_task_checkpoints", False),
+            "min_steps_per_task": None if args.synthetic else cfg["training"].get("min_steps_per_task"),
+            "max_steps_per_task": args.max_steps or (None if args.synthetic else cfg["training"].get("max_steps_per_task")),
+            "early_stop_loss": None if args.synthetic else cfg["training"].get("early_stop_loss"),
+            "early_stop_min_steps": int(cfg["training"].get("early_stop_min_steps", 2500)),
+        }
+
+        trainer = CLIPContinualTrainer(
+            model=model,
+            tasks=tasks,
+            hw=hw,
+            config=train_cfg,
+            logger=logger,
+            text_encoder_fn=text_fn,
+            processor=processor,
+        )
+        auto_resume = (not args.no_resume) and bool(cfg["training"].get("auto_resume", True))
+        return trainer.run(auto_resume=auto_resume)
+    finally:
+        destroy_distributed_if_needed()
 
 
 def parse_args() -> argparse.Namespace:
@@ -257,6 +302,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--r-null", type=int, default=None)
     parser.add_argument("--damping-lambda", type=float, default=None)
     parser.add_argument("--anchor-mu", type=float, default=None)
+    parser.add_argument("--text-anchor-gamma", type=float, default=None)
+    parser.add_argument("--time-scaling", type=str, choices=["none", "sqrt", "linear"], default=None)
     parser.add_argument("--projection-mode", type=str, choices=["soft", "hard", "none"], default=None)
     parser.add_argument("--precision", type=str, default=None)
     parser.add_argument("--seed", type=int, default=None)

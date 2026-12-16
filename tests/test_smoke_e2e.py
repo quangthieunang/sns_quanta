@@ -740,12 +740,20 @@ def test_multi_template_text_training_and_group1_config_fixes(tmp_path: Path):
     trainer.run(auto_resume=False)
     assert len(seen_template_ids) >= 3, f"Expected multi-template sampling during training, saw only {seen_template_ids}"
 
-    # 2. Verify Group-1 config & full SUN397 mirror settings
+    # 2. Verify P0 + full-10-epoch config & full SUN397 mirror settings
     with open(ROOT_DIR / "configs/clip_mtil.yaml", "r", encoding="utf-8") as f:
         cfg = yaml.safe_load(f)
     assert cfg["model"]["text_target_modules"] == ["q_proj", "k_proj", "v_proj", "out_proj"]
+    assert int(cfg["model"]["text_min_layer_idx"]) == 6
+    assert int(cfg["adapter"]["r_null"]) == 768
+    assert int(cfg["adapter"]["text_r_null"]) == 512
+    assert cfg["adapter"]["time_scaling"] == "sqrt"
+    assert float(cfg["adapter"]["pretrained_energy_text"]) == pytest.approx(0.75)
+    assert float(cfg["adapter"]["text_anchor_gamma"]) > 0.0
     assert float(cfg["adapter"]["merge_denoising_energy"]) == 1.0
+    assert int(cfg["training"]["epochs_per_task"]) == 10
     assert cfg["training"]["max_steps_per_task"] is None
+    assert cfg["training"]["early_stop_loss"] is None
     assert HF_MTIL_MIRRORS["SUN397"] == "dpdl-benchmark/sun397"
     assert "tanganke/sun397" in HF_MTIL_FALLBACK_MIRRORS["SUN397"]
 
@@ -753,3 +761,154 @@ def test_multi_template_text_training_and_group1_config_fixes(tmp_path: Path):
     ds = SyntheticMTILDataset(num_samples=15, num_classes=3, image_size=16, seed=0)
     _, _, euro_clean = _normalize_task_classes_and_splits("EuroSAT", ds, ds, ["AnnualCrop", "SeaLake", "Forest"])
     assert euro_clean == ["annual crop land", "lake or sea", "forest"]
+
+
+def test_p0_zero_shot_eval_text_anchor_and_frozen_text_layer_cache_e2e(tmp_path: Path):
+    """Verify P0 features end-to-end on a HF-style CLIP stub with 4 text encoder layers:
+    1. Zero-Shot (Task 0) evaluation recorded in JSON/Markdown & preserved on Auto-Resume.
+    2. Zero-Shot Text Prototype Anchor (text_anchor_gamma > 0) active & anchored to Task-0 weights.
+    3. Frozen shallow text layers (layers 0..1) cached once per task and skipped during training steps,
+       while deep text layers (layers 2..3) update cleanly with full gradients."""
+
+    class _HFStyleTextLayer(nn.Module):
+        def __init__(self, dim: int):
+            super().__init__()
+            self.self_attn = nn.Module()
+            self.self_attn.q_proj = nn.Linear(dim, dim)
+            self.self_attn.k_proj = nn.Linear(dim, dim)
+            self.self_attn.v_proj = nn.Linear(dim, dim)
+            self.self_attn.out_proj = nn.Linear(dim, dim)
+            self.train_calls = 0
+
+        def forward(self, hidden_states: torch.Tensor, attention_mask=None, causal_attention_mask=None):
+            if self.training:
+                self.train_calls += 1
+            h = self.self_attn.out_proj(
+                0.25 * (self.self_attn.q_proj(hidden_states) + self.self_attn.k_proj(hidden_states) + self.self_attn.v_proj(hidden_states))
+            )
+            return (hidden_states + h,)
+
+    class _HFStyleCLIPStub(nn.Module):
+        def __init__(self, vis_dim: int = 64, txt_dim: int = 32, vocab_size: int = 64):
+            super().__init__()
+            self._vis = SyntheticDualEncoder(hidden_dim=vis_dim, num_layers=2, image_size=32)
+            self.text_model = nn.Module()
+            self.text_model.eos_token_id = 2
+            self.text_model.embeddings = nn.Embedding(vocab_size, txt_dim)
+            self.text_model.encoder = nn.Module()
+            self.text_model.encoder.layers = nn.ModuleList([_HFStyleTextLayer(txt_dim) for _ in range(4)])
+            self.text_model.final_layer_norm = nn.LayerNorm(txt_dim)
+            self.text_projection = nn.Linear(txt_dim, vis_dim, bias=False)
+            self.logit_scale = nn.Parameter(torch.tensor(2.3))
+
+        def get_image_features(self, pixel_values: torch.Tensor) -> torch.Tensor:
+            return self._vis.get_image_features(pixel_values=pixel_values)
+
+        def get_text_features(self, input_ids: torch.Tensor, attention_mask: torch.Tensor) -> torch.Tensor:
+            h = self.text_model.embeddings(input_ids)
+            for blk in self.text_model.encoder.layers:
+                h = blk(h, attention_mask=attention_mask, causal_attention_mask=None)[0]
+            h = self.text_model.final_layer_norm(h)
+            pooled = h[torch.arange(h.shape[0], device=h.device), input_ids.argmax(dim=-1)]
+            return self.text_projection(pooled)
+
+    hw = detect_hardware("fp32")
+    tasks = _make_two_clip_tasks(seed=42)
+    processor = _MockCLIPProcessor()
+    run_dir = tmp_path / "p0_e2e"
+
+    def _build():
+        m = _HFStyleCLIPStub(vis_dim=64, txt_dim=32)
+        inject_adapters(
+            m,
+            method="sns_quanta",
+            target_modules=["q_proj", "k_proj", "v_proj", "out_proj"],
+            prefix_filter="vision_model",
+            per_dim_features=[4, 4, 2, 2],
+            alpha=0.5,
+            alpha_schedule="shallow_to_deep",
+            alpha_min_ratio=0.2,
+            r_null=64,
+            damping_lambda=0.45,
+            init_mode="orthogonal",
+            freeze_base=True,
+        )
+        inject_adapters(
+            m,
+            method="sns_quanta",
+            target_modules=["q_proj", "k_proj", "v_proj", "out_proj"],
+            prefix_filter="text_model",
+            min_layer_idx=2,
+            per_dim_features=[4, 2, 2, 2],
+            alpha=0.15,
+            alpha_schedule="shallow_to_deep",
+            alpha_min_ratio=0.2,
+            r_null=32,
+            damping_lambda=0.45,
+            init_mode="orthogonal",
+            freeze_base=False,
+        )
+        return m.to(hw.torch_device)
+
+    cfg = {
+        "method": "sns_quanta",
+        "anchor_mu": 0.04,
+        "text_anchor_gamma": 1.0,
+        "eval_zero_shot": True,
+        "cache_frozen_text_layers": True,
+        "time_scaling": "sqrt",
+        "pretrained_energy_vision": 0.85,
+        "pretrained_energy_text": 0.75,
+        "lr": 1e-3,
+        "weight_decay": 0.0,
+        "epochs_per_task": 2,
+        "batch_size": 16,
+        "eval_batch_size": 24,
+        "num_workers": 0,
+        "cov_max_samples": 32,
+        "seed": 42,
+        "eigh_device": "cpu",
+    }
+
+    seed_everything(42)
+    model = _build()
+    trainer = CLIPContinualTrainer(
+        model=model,
+        tasks=tasks,
+        hw=hw,
+        config=cfg,
+        logger=ExperimentLogger(str(run_dir), experiment_name="p0_e2e"),
+        processor=processor,
+    )
+    assert len(trainer._pretrained_text_anchors) == 2
+
+    out = trainer.run(auto_resume=False)
+    # 1. Frozen shallow text layers 0 & 1 must NEVER be executed during training steps!
+    assert model.text_model.encoder.layers[0].train_calls == 0
+    assert model.text_model.encoder.layers[1].train_calls == 0
+    assert model.text_model.encoder.layers[2].train_calls > 0
+    assert model.text_model.encoder.layers[3].train_calls > 0
+
+    # 2. Zero-Shot (Task 0) scores exported to output, JSON, and Markdown
+    assert out["zero_shot_scores"] is not None and len(out["zero_shot_scores"]) == 2
+    assert "ZeroShot_Avg" in out["cl_metrics"]
+    md_text = Path(out["exported_files"]["markdown"]).read_text(encoding="utf-8")
+    assert "Zero-Shot (Task 0)" in md_text
+
+    # 3. Text anchor loss tracked in logs
+    assert all("text_anchor_loss" in entry for entry in out["task_logs"])
+    assert any(entry["text_anchor_loss"] > 0.0 for entry in out["task_logs"])
+
+    # 4. Auto-resume restores zero_shot_scores cleanly
+    seed_everything(42)
+    model2 = _build()
+    trainer2 = CLIPContinualTrainer(
+        model=model2,
+        tasks=tasks,
+        hw=hw,
+        config=cfg,
+        logger=ExperimentLogger(str(run_dir), experiment_name="p0_e2e_resume"),
+        processor=processor,
+    )
+    out2 = trainer2.run(auto_resume=True)
+    assert out2["zero_shot_scores"] == out["zero_shot_scores"]

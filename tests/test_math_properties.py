@@ -666,3 +666,175 @@ def test_fused_weight_space_projection_matches_input_space_with_projector():
         layer_fused.merge_after_task(U_r, d_r, d_tail=d_tail)
         y_after = layer_fused(x_zero).detach()
         assert (y_before - y_after).abs().max().item() < 1e-4
+
+
+def test_dense_precomputed_projector_exact_equivalence_and_full_spectrum_leakage():
+    """Verify dense 1-GEMM P_proj matches factored (U_r, d_r) 2-GEMM in forward, dx, gate grads, and merge,
+    and verify Full-Spectrum Dual-Subspace Tikhonov strictly reduces energy_leakage_ratio vs truncation."""
+    torch.manual_seed(2026)
+    d = 64
+    base = nn.Linear(d, d)
+    U_r, _ = torch.linalg.qr(torch.randn(d, d))  # Full spectrum r == d
+    d_r = torch.cat([torch.ones(20), torch.linspace(0.95, 0.05, d - 20)])
+
+    for mat_thresh in (10000, 16):  # Path A (input-space) and Path B (fused weight-space)
+        for d_tail in (0.0, 0.12):
+            layer_factored = SNSQuanTALinear.from_linear(
+                base,
+                per_dim_features=[4, 4, 2, 2],
+                alpha=0.5,
+                init_mode="orthogonal",
+                materialize_threshold=mat_thresh,
+                dense_projector_max_dim=0,
+            )
+            layer_dense = SNSQuanTALinear.from_linear(
+                base,
+                per_dim_features=[4, 4, 2, 2],
+                alpha=0.5,
+                init_mode="orthogonal",
+                materialize_threshold=mat_thresh,
+                dense_projector_max_dim=1024,
+            )
+            torch.manual_seed(55)
+            layer_factored.prepare_for_task(U_r, d_r, d_tail=d_tail)
+            torch.manual_seed(55)
+            layer_dense.prepare_for_task(U_r, d_r, d_tail=d_tail)
+            assert layer_dense.P_proj is not None and layer_dense.U_r is None
+            assert layer_factored.P_proj is None and layer_factored.U_r is not None
+
+            # Zero-shock holds identically
+            x0 = torch.randn(4, 8, d)
+            assert (layer_dense(x0) - base(x0)).abs().max().item() < 1e-5
+
+            with torch.no_grad():
+                for k in layer_dense.quanta_weights:
+                    delta = torch.randn_like(layer_dense.quanta_weights[k]) * 0.07
+                    layer_factored.quanta_weights[k].add_(delta)
+                    layer_dense.quanta_weights[k].add_(delta)
+
+            x1 = torch.randn(4, 8, d, requires_grad=True)
+            x2 = x1.detach().clone().requires_grad_(True)
+            g_out = torch.randn(4, 8, d)
+            y1 = layer_factored(x1)
+            y2 = layer_dense(x2)
+            assert (y1 - y2).abs().max().item() < 1e-5
+
+            (y1 * g_out).sum().backward()
+            (y2 * g_out).sum().backward()
+            assert (x1.grad - x2.grad).abs().max().item() < 1e-5
+            for k in layer_dense.quanta_weights:
+                g1 = layer_factored.quanta_weights[k].grad
+                g2 = layer_dense.quanta_weights[k].grad
+                assert (g1 - g2).norm().item() / g1.norm().clamp_min(1e-8).item() < 1e-5
+
+            # Lossless merge clears P_proj and matches unmerged output
+            y_pre = layer_dense(x0).detach()
+            dw_dense = layer_dense.merge_after_task()
+            dw_fact = layer_factored.merge_after_task()
+            assert layer_dense.P_proj is None and layer_dense.is_merged
+            assert (dw_dense - dw_fact).abs().max().item() < 1e-5
+            assert (layer_dense(x0).detach() - y_pre).abs().max().item() < 1e-4
+
+    # Full-spectrum Dual-Subspace Tikhonov strictly cuts energy_leakage_ratio vs truncated r_null
+    m = nn.Module()
+    m.vision_model = nn.Linear(d, d)
+    layers = inject_adapters(
+        m,
+        method="sns_quanta",
+        target_modules=["vision_model"],
+        per_dim_features=[4, 4, 2, 2],
+        r_null=d,
+        damping_lambda=0.45,
+        init_mode="orthogonal",
+    )
+    reg = SharedCovarianceRegistry(trace_normalize=True, projection_mode="soft", time_scaling="sqrt")
+    reg.register_layers(layers)
+    reg.init_pretrained_subspaces(layers, energy_ratio_vision=0.50)
+    with CovarianceCollector(reg, layers) as col:
+        _ = m.vision_model(torch.randn(256, d))
+        col.finalize()
+
+    _, _, _, diag_trunc = reg.compute_layer_projector("vision_model", "vision_model", r_null=8, damping_lambda=0.45, task_idx=5)
+    _, _, _, diag_full = reg.compute_layer_projector("vision_model", "vision_model", r_null=d, damping_lambda=0.45, task_idx=5)
+    assert diag_full["full_spectrum"] is True
+    assert diag_trunc["full_spectrum"] is False
+    assert diag_full["energy_leakage_ratio"] < diag_trunc["energy_leakage_ratio"]
+
+
+def test_block_aligned_alpha_min_layer_idx_and_vectorized_anchor_loss():
+    """Verify block-aligned alpha_schedule, proj_alpha_scale, min_layer_idx filtering,
+    and NaN-free vectorized compute_total_tensor_anchor_loss."""
+    from src.core.injector import compute_total_tensor_anchor_loss
+
+    class _MiniEncoder(nn.Module):
+        def __init__(self, n_blocks: int = 4, dim: int = 32):
+            super().__init__()
+            self.encoder = nn.Module()
+            self.encoder.layers = nn.ModuleList()
+            for _ in range(n_blocks):
+                blk = nn.Module()
+                attn = nn.Module()
+                attn.q_proj = nn.Linear(dim, dim)
+                attn.k_proj = nn.Linear(dim, dim)
+                attn.v_proj = nn.Linear(dim, dim)
+                attn.out_proj = nn.Linear(dim, dim)
+                blk.self_attn = attn
+                self.encoder.layers.append(blk)
+
+    model = _MiniEncoder(n_blocks=4, dim=32)
+    injected = inject_adapters(
+        model,
+        method="sns_quanta",
+        target_modules=["q_proj", "k_proj", "v_proj", "out_proj"],
+        per_dim_features=[4, 2, 2, 2],
+        alpha=0.50,
+        alpha_schedule="shallow_to_deep",
+        alpha_min_ratio=0.2,
+        proj_alpha_scale={"v_proj": 0.85, "out_proj": 0.85},
+        min_layer_idx=1,
+        init_mode="orthogonal",
+    )
+    # Block 0 must be completely skipped & frozen; blocks 1, 2, 3 adapted (3 * 4 = 12 layers)
+    assert len(injected) == 12
+    assert not model.encoder.layers[0].self_attn.q_proj.weight.requires_grad
+    assert not isinstance(model.encoder.layers[0].self_attn.q_proj, SNSQuanTALinear)
+
+    # Inside block 1 (shallowest adapted block, frac=0.0): q_proj == k_proj == 0.2 * 0.50 = 0.10
+    b1 = model.encoder.layers[1].self_attn
+    assert b1.q_proj.alpha == pytest.approx(0.10, abs=1e-6)
+    assert b1.k_proj.alpha == pytest.approx(0.10, abs=1e-6)
+    assert b1.v_proj.alpha == pytest.approx(0.10 * 0.85, abs=1e-6)
+    assert b1.out_proj.alpha == pytest.approx(0.10 * 0.85, abs=1e-6)
+
+    # Inside block 3 (deepest adapted block, frac=1.0): q_proj == k_proj == 0.50
+    b3 = model.encoder.layers[3].self_attn
+    assert b3.q_proj.alpha == pytest.approx(0.50, abs=1e-6)
+    assert b3.k_proj.alpha == pytest.approx(0.50, abs=1e-6)
+    assert b3.v_proj.alpha == pytest.approx(0.50 * 0.85, abs=1e-6)
+    assert b3.out_proj.alpha == pytest.approx(0.50 * 0.85, abs=1e-6)
+
+    # Vectorized anchor loss: zero & NaN-free gradients at initialization (T == S)
+    layer_list = list(injected.values())
+    for lyr in layer_list:
+        lyr.prepare_for_task(None, None)
+    loss_init = compute_total_tensor_anchor_loss(model, mu=0.04, layers=layer_list)
+    assert loss_init.item() == pytest.approx(0.0, abs=1e-7)
+    loss_init.backward()
+    for lyr in layer_list:
+        for p in lyr.quanta_weights.values():
+            assert p.grad is not None and torch.isfinite(p.grad).all()
+            assert p.grad.abs().max().item() == pytest.approx(0.0, abs=1e-7)
+            p.grad = None
+
+    # After perturbation, vectorized anchor loss matches per-layer sum identically
+    with torch.no_grad():
+        for lyr in layer_list:
+            for p in lyr.quanta_weights.values():
+                p.add_(torch.randn_like(p) * 0.05)
+    loss_vec = compute_total_tensor_anchor_loss(model, mu=0.04, layers=layer_list)
+    loss_ref = 0.04 * sum(lyr.tensor_anchor_loss() for lyr in layer_list)
+    assert abs(loss_vec.item() - loss_ref.item()) < 1e-5
+    loss_vec.backward()
+    for lyr in layer_list:
+        for p in lyr.quanta_weights.values():
+            assert p.grad is not None and torch.isfinite(p.grad).all() and p.grad.norm().item() > 0.0

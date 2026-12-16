@@ -99,6 +99,7 @@ class SNSQuanTALinear(nn.Linear):
         use_opt_einsum: bool = True,
         init_mode: str = "kaiming",
         merge_denoising_energy: float = 1.0,
+        dense_projector_max_dim: int = 1024,
         device=None,
         dtype=None,
     ):
@@ -126,6 +127,7 @@ class SNSQuanTALinear(nn.Linear):
         self.use_opt_einsum: bool = bool(use_opt_einsum)
         self.init_mode: str = str(init_mode)
         self.merge_denoising_energy: float = float(merge_denoising_energy)
+        self.dense_projector_max_dim: int = int(dense_projector_max_dim)
         self.d_tail: float = 0.0
 
         self.quanta_dropout = nn.Dropout(p=quanta_dropout) if quanta_dropout > 0.0 else nn.Identity()
@@ -155,9 +157,12 @@ class SNSQuanTALinear(nn.Linear):
                 persistent=False,
             )
 
-        # 3. GPU Soft-Projector buffers (O(d_in * r)) — None at Task 1 or when merged
+        # 3. GPU Soft-Projector buffers — either precomputed dense P_proj (d_in x d_in) for
+        #    compact dims (d_in <= dense_projector_max_dim, e.g. CLIP 512/768 -> single GEMM,
+        #    r_null-independent speed) or low-rank (U_r, d_r) for huge dims (e.g. LLaVA 4096).
         self.register_buffer("U_r", None, persistent=False)
         self.register_buffer("d_r", None, persistent=False)
+        self.register_buffer("P_proj", None, persistent=False)
 
         # Freeze base linear parameters
         self.weight.requires_grad = False
@@ -183,6 +188,7 @@ class SNSQuanTALinear(nn.Linear):
         use_opt_einsum: bool = True,
         init_mode: str = "kaiming",
         merge_denoising_energy: float = 1.0,
+        dense_projector_max_dim: int = 1024,
     ) -> "SNSQuanTALinear":
         """Wrap an existing `nn.Linear` without altering its weights or device/dtype."""
         layer = cls(
@@ -200,6 +206,7 @@ class SNSQuanTALinear(nn.Linear):
             use_opt_einsum=use_opt_einsum,
             init_mode=init_mode,
             merge_denoising_energy=merge_denoising_energy,
+            dense_projector_max_dim=dense_projector_max_dim,
             device=linear.weight.device,
             dtype=linear.weight.dtype,
         )
@@ -300,6 +307,25 @@ class SNSQuanTALinear(nn.Linear):
         k = max(1, min(k, int(s.numel())))
         return (U[:, :k] * s[:k]) @ Vh[:k, :]
 
+    @staticmethod
+    def _build_dense_projector(
+        d_in: int,
+        U_r: torch.Tensor,
+        d_r: torch.Tensor,
+        d_tail: float = 0.0,
+    ) -> torch.Tensor:
+        """
+        Precompute exact symmetric projector matrix P in R^{d_in x d_in} (FP32):
+            P = (1 - d_tail) * I - U_r diag(d_r - d_tail) U_r^T.
+        Enables O(1)-GEMM Full-Spectrum projection (T @ P) independent of r_null.
+        """
+        eye = torch.eye(d_in, dtype=torch.float32, device=U_r.device)
+        if d_tail > 0.0:
+            P = eye * (1.0 - d_tail) - ((U_r * (d_r - d_tail)) @ U_r.transpose(0, 1))
+        else:
+            P = eye - ((U_r * d_r) @ U_r.transpose(0, 1))
+        return (0.5 * (P + P.transpose(0, 1))).contiguous()
+
     @torch.no_grad()
     def prepare_for_task(
         self,
@@ -311,7 +337,8 @@ class SNSQuanTALinear(nn.Linear):
         Prepare layer for training Task t:
         1. Re-initialize {T^(a)} and copy frozen anchors {S^(a)} = {T^(a)}.
         2. Pre-merge -alpha * S_t * P_{t-1} into base weight W'_{t-1}.
-        3. Upload lightweight (U_r, d_r) buffers and d_tail scalar to GPU.
+        3. Upload projector buffers: precomputed dense P_proj for compact dims (single GEMM,
+           exact Full-Spectrum with r_null-independent cost) or factored (U_r, d_r) for large dims.
         """
         if not self.is_merged:
             raise RuntimeError(
@@ -323,6 +350,7 @@ class SNSQuanTALinear(nn.Linear):
         device = self.weight.device
         w_dtype = self.weight.dtype
         self.d_tail = float(d_tail)
+        P_cpu: Optional[torch.Tensor] = None
 
         if U_r_cpu is not None and d_r_cpu is not None:
             U_r_f32 = U_r_cpu.to(device="cpu", dtype=torch.float32)
@@ -330,15 +358,26 @@ class SNSQuanTALinear(nn.Linear):
             if not (torch.isfinite(U_r_f32).all() and torch.isfinite(d_r_f32).all()):
                 raise RuntimeError("Non-finite spectral projector (U_r / d_r) passed to prepare_for_task().")
             proj_dtype = torch.float32 if w_dtype == torch.float16 else w_dtype
-            self.U_r = U_r_f32.to(device=device, dtype=proj_dtype)
-            self.d_r = d_r_f32.to(device=device, dtype=proj_dtype)
+            if self.dense_projector_max_dim > 0 and self.in_features <= self.dense_projector_max_dim:
+                P_cpu = self._build_dense_projector(self.in_features, U_r_f32, d_r_f32, d_tail=self.d_tail)
+                self.P_proj = P_cpu.to(device=device, dtype=proj_dtype)
+                self.U_r = None
+                self.d_r = None
+            else:
+                self.P_proj = None
+                self.U_r = U_r_f32.to(device=device, dtype=proj_dtype)
+                self.d_r = d_r_f32.to(device=device, dtype=proj_dtype)
         else:
             U_r_f32, d_r_f32 = None, None
+            self.P_proj = None
             self.U_r = None
             self.d_r = None
 
         S_full_cpu = self.materialize_operator_fp32_cpu(use_anchor=True)
-        S_proj_cpu = self._apply_right_projector(S_full_cpu, U_r_f32, d_r_f32, d_tail=self.d_tail)
+        if P_cpu is not None:
+            S_proj_cpu = S_full_cpu @ P_cpu
+        else:
+            S_proj_cpu = self._apply_right_projector(S_full_cpu, U_r_f32, d_r_f32, d_tail=self.d_tail)
 
         if self.fp32_master:
             W_prime_cpu = self._w_master_cpu - self.alpha * S_proj_cpu
@@ -366,6 +405,10 @@ class SNSQuanTALinear(nn.Linear):
         T_full = self.materialize_operator_fp32_cpu(use_anchor=False)
         S_full = self.materialize_operator_fp32_cpu(use_anchor=True)
         delta_T = T_full - S_full
+
+        if U_r_cpu is None and self.P_proj is not None and (d_tail is None or float(d_tail) == self.d_tail):
+            P_f32 = self.P_proj.detach().to(device="cpu", dtype=torch.float32)
+            return self.alpha * (delta_T @ P_f32)
 
         if U_r_cpu is None and self.U_r is not None:
             U_r_f32 = self.U_r.detach().to(device="cpu", dtype=torch.float32)
@@ -417,22 +460,27 @@ class SNSQuanTALinear(nn.Linear):
         else:
             # In-place ablation mode: add back alpha * T_theta * P_{t-1} onto W'_{t-1}
             T_full = self.materialize_operator_fp32_cpu(use_anchor=False)
-            U_r_f32 = (
-                U_r_cpu.to(device="cpu", dtype=torch.float32)
-                if U_r_cpu is not None
-                else (self.U_r.detach().to(device="cpu", dtype=torch.float32) if self.U_r is not None else None)
-            )
-            d_r_f32 = (
-                d_r_cpu.to(device="cpu", dtype=torch.float32)
-                if d_r_cpu is not None
-                else (self.d_r.detach().to(device="cpu", dtype=torch.float32) if self.d_r is not None else None)
-            )
-            T_proj = self.alpha * self._apply_right_projector(T_full, U_r_f32, d_r_f32, d_tail=eff_d_tail)
+            if U_r_cpu is None and self.P_proj is not None and eff_d_tail == self.d_tail:
+                P_f32 = self.P_proj.detach().to(device="cpu", dtype=torch.float32)
+                T_proj = self.alpha * (T_full @ P_f32)
+            else:
+                U_r_f32 = (
+                    U_r_cpu.to(device="cpu", dtype=torch.float32)
+                    if U_r_cpu is not None
+                    else (self.U_r.detach().to(device="cpu", dtype=torch.float32) if self.U_r is not None else None)
+                )
+                d_r_f32 = (
+                    d_r_cpu.to(device="cpu", dtype=torch.float32)
+                    if d_r_cpu is not None
+                    else (self.d_r.detach().to(device="cpu", dtype=torch.float32) if self.d_r is not None else None)
+                )
+                T_proj = self.alpha * self._apply_right_projector(T_full, U_r_f32, d_r_f32, d_tail=eff_d_tail)
             self.weight.data.add_(T_proj.to(device=device, dtype=w_dtype))
             self._w_master_cpu = self.weight.detach().to(device="cpu", dtype=torch.float32).clone()
 
         self.U_r = None
         self.d_r = None
+        self.P_proj = None
         self.d_tail = 0.0
         self.is_merged = True
         return delta_W
@@ -450,7 +498,14 @@ class SNSQuanTALinear(nn.Linear):
         return loss
 
     def _project_input(self, x: torch.Tensor) -> torch.Tensor:
-        """Apply Soft Input Null-Space Projector P_{t-1} x in O(d_in * r) in strict FP32."""
+        """Apply Soft Input Null-Space Projector P_{t-1} x in strict FP32."""
+        if self.P_proj is not None:
+            amp_device = x.device.type if x.device.type in ("cuda", "cpu") else "cpu"
+            with torch.amp.autocast(device_type=amp_device, enabled=False):
+                x_f32 = x.float()
+                P_f32 = self.P_proj if self.P_proj.dtype == torch.float32 else self.P_proj.float()
+                proj = x_f32 @ P_f32
+            return proj.to(dtype=x.dtype)
         if self.U_r is None or self.d_r is None:
             return x * (1.0 - self.d_tail) if self.d_tail > 0.0 else x
         amp_device = x.device.type if x.device.type in ("cuda", "cpu") else "cpu"
@@ -520,7 +575,10 @@ class SNSQuanTALinear(nn.Linear):
         with torch.amp.autocast(device_type=amp_device, enabled=False):
             T_full = self.einsum_engine.materialize_matrix(tensors_f32, use_opt_einsum=self.use_opt_einsum)
             T_slice = T_full[: self.out_features, : self.in_features]
-            if self.U_r is not None and self.d_r is not None:
+            if self.P_proj is not None:
+                P_f32 = self.P_proj if self.P_proj.dtype == torch.float32 else self.P_proj.float()
+                T_eff = T_slice @ P_f32
+            elif self.U_r is not None and self.d_r is not None:
                 U_r_f32 = self.U_r if self.U_r.dtype == torch.float32 else self.U_r.float()
                 d_r_f32 = self.d_r if self.d_r.dtype == torch.float32 else self.d_r.float()
                 T_eff = self._apply_right_projector(T_slice, U_r_f32, d_r_f32, d_tail=self.d_tail)
@@ -576,6 +634,8 @@ class SNSQuanTALinear(nn.Linear):
         self.weight.data.copy_(self._w_master_cpu.to(device=self.weight.device, dtype=self.weight.dtype))
         self.U_r = None
         self.d_r = None
+        self.P_proj = None
+        self.d_tail = 0.0
         self.is_merged = True
 
     def extra_repr(self) -> str:
