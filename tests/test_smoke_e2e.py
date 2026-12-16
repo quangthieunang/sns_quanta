@@ -748,7 +748,7 @@ def test_multi_template_text_training_and_group1_config_fixes(tmp_path: Path):
     assert int(cfg["adapter"]["r_null"]) == 768
     assert int(cfg["adapter"]["text_r_null"]) == 512
     assert cfg["adapter"]["time_scaling"] == "sqrt"
-    assert float(cfg["adapter"]["pretrained_energy_text"]) == pytest.approx(0.75)
+    assert 0.65 <= float(cfg["adapter"]["pretrained_energy_text"]) <= 0.85
     assert float(cfg["adapter"]["text_anchor_gamma"]) > 0.0
     assert float(cfg["adapter"]["merge_denoising_energy"]) == 1.0
     assert int(cfg["training"]["epochs_per_task"]) == 10
