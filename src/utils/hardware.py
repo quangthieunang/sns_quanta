@@ -14,6 +14,7 @@ import gc
 import os
 import random
 from dataclasses import asdict, dataclass
+from datetime import timedelta
 from typing import Any, Dict, Optional
 
 import numpy as np
@@ -221,7 +222,15 @@ def init_distributed_if_needed(hw: HardwareConfig) -> HardwareConfig:
             hw.recommended_eigh_device = f"cuda:{local_rank}"
 
     if not dist.is_initialized():
-        dist.init_process_group(backend=backend, rank=rank, world_size=world_size)
+        # Generous 60-minute timeout so rank 1 never trips NCCL watchdog while rank 0
+        # downloads/extracts large MTIL datasets (e.g. full 87k SUN397, Food101) on Kaggle.
+        timeout_min = int(os.environ.get("SNS_QUANTA_DDP_TIMEOUT_MIN", "60"))
+        dist.init_process_group(
+            backend=backend,
+            rank=rank,
+            world_size=world_size,
+            timeout=timedelta(minutes=timeout_min),
+        )
 
     hw.rank = rank
     hw.local_rank = local_rank
