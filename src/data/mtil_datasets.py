@@ -201,8 +201,8 @@ def clean_mtil_class_name(task_name: str, raw_name: str) -> str:
         return name.replace("_", " ").strip()
 
     if t_low == "sun397":
-        # Strip leading single-letter directory prefix (e.g. 'a/abbey' -> 'abbey') and replace '/' & '_'
-        name = re.sub(r"^[a-zA-Z]/", "", name)
+        # Strip optional leading '/' and single-letter directory prefix (e.g. '/a/abbey' or 'a/abbey' -> 'abbey')
+        name = re.sub(r"^/?[a-zA-Z]/", "", name)
         return name.replace("/", " ").replace("_", " ").strip()
 
     if t_low == "flowers":

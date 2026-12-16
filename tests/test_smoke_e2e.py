@@ -912,3 +912,16 @@ def test_p0_zero_shot_eval_text_anchor_and_frozen_text_layer_cache_e2e(tmp_path:
     )
     out2 = trainer2.run(auto_resume=True)
     assert out2["zero_shot_scores"] == out["zero_shot_scores"]
+
+
+def test_mtil_class_name_normalization_sun397_eurosat():
+    """Ensure SUN397 strips both '/a/abbey' (dpdl-benchmark HF) and 'a/abbey' prefixes cleanly."""
+    from src.data.mtil_datasets import clean_mtil_class_name
+
+    assert clean_mtil_class_name("SUN397", "/a/abbey") == "abbey"
+    assert clean_mtil_class_name("SUN397", "a/abbey") == "abbey"
+    assert clean_mtil_class_name("SUN397", "/a/apartment_building/outdoor") == "apartment building outdoor"
+    assert clean_mtil_class_name("SUN397", "/b/bakery/shop") == "bakery shop"
+    assert clean_mtil_class_name("SUN397", "/z/zoo") == "zoo"
+    assert clean_mtil_class_name("EuroSAT", "HerbaceousVegetation") == "brushland or shrubland"
+    assert clean_mtil_class_name("EuroSAT", "SeaLake") == "lake or sea"
