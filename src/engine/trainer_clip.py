@@ -180,15 +180,15 @@ class CLIPContinualTrainer:
         self.text_anchor_gamma = float(config.get("text_anchor_gamma", 0.0))
         self.vision_orth_gamma = float(config.get("vision_orth_gamma", 0.0))
         self.vision_orth_prev_gamma = float(config.get("vision_orth_prev_gamma", 0.0))
-        self.vision_orth_cone_energy = float(config.get("vision_orth_cone_energy", 0.95))
-        self.vision_orth_max_cone_ratio = float(config.get("vision_orth_max_cone_ratio", 0.50))
+        self.vision_orth_cone_energy = float(config.get("vision_orth_cone_energy", 0.99))
+        self.vision_orth_max_cone_ratio = float(config.get("vision_orth_max_cone_ratio", 0.65))
         self.label_smoothing = float(config.get("label_smoothing", 0.0))
         self.ema_decay = float(config.get("ema_decay", 0.0))
-        self.ema_start_ratio = float(config.get("ema_start_ratio", 0.5))
+        self.ema_start_ratio = float(config.get("ema_start_ratio", 0.7))
         self.cov_mode = str(config.get("cov_mode", "input")).lower()
         if self.cov_mode not in ("input", "fisher"):
             raise ValueError(f"Unsupported cov_mode={self.cov_mode!r}. Expected 'input' or 'fisher'.")
-        self.fisher_temperature = float(config.get("fisher_temperature", 15.0))
+        self.fisher_temperature = float(config.get("fisher_temperature", 35.0))
         self.use_visual_prototypes = bool(config.get("use_visual_prototypes", False))
         self.proto_eval_alpha = float(config.get("proto_eval_alpha", 0.5))
         self.eval_zero_shot = bool(config.get("eval_zero_shot", True))
@@ -297,27 +297,67 @@ class CLIPContinualTrainer:
         if was_training:
             self.model.train()
 
+    @staticmethod
+    def _compute_adaptive_ema_decay(base_decay: float, ema_steps: int) -> float:
+        """
+        Step-adaptive EMA decay ensuring the initial shadow at `ema_start_step` decays to
+        < 1% weight (exp(-5) ~= 0.0067) by the final step even on short MTIL tasks
+        (e.g., Flowers 320 steps, DTD 590 steps, Aircraft 1050 steps).
+        """
+        if base_decay <= 0.0 or ema_steps <= 1:
+            return 0.0
+        adaptive_cap = 1.0 - 5.0 / float(ema_steps)
+        return float(min(base_decay, max(0.5, adaptive_cap)))
+
     def _build_task_semantic_cone(self, task: MTILTaskData) -> Optional[torch.Tensor]:
         """
-        Compute orthonormal basis Q_t in R^{D x k_t} spanning Task t's class text prototypes E_t,
-        covering `vision_orth_cone_energy` (capped at `vision_orth_max_cone_ratio * D`).
-        Drift orthogonal to span(Q_t) has zero benefit for Task t and purely damages Zero-Shot Transfer.
+        Compute orthonormal basis Q_t in R^{D x k_t} spanning Task t's class text prototypes E_t
+        via Centered SVD:
+            mu_t = mean_c(E_t[c]),  E_cent = E_t - mu_t
+            Q_t = orth([mu_t, top-k_c left singular vectors of E_cent^T])
+        Centering prevents shared prompt prefixes (e.g., "a photo of a ..., a type of aircraft"
+        where pairwise cosine ~ 0.90) from letting s_1 swallow ~90% of uncentered energy and
+        truncating fine-grained inter-class discriminative directions into the penalized complement.
         """
         E_t = self._pretrained_mean_text_protos.get(task.name)
         if E_t is None or E_t.numel() == 0:
             return None
         E_f32 = E_t.to(device="cpu", dtype=torch.float32)  # (C_t, D)
-        D = int(E_f32.shape[1])
-        U_e, s_e, _ = torch.linalg.svd(E_f32.T, full_matrices=False)  # U_e: (D, min(D, C_t))
-        energies = s_e.pow(2)
-        tot = float(energies.sum().item())
-        if tot <= 1e-12:
-            return None
-        cum = torch.cumsum(energies, dim=0) / tot
-        k_t = int((cum < self.vision_orth_cone_energy).sum().item()) + 1
+        C_t, D = int(E_f32.shape[0]), int(E_f32.shape[1])
         max_k = max(1, int(math.floor(self.vision_orth_max_cone_ratio * float(D))))
-        k_t = max(1, min(k_t, int(s_e.numel()), max_k))
-        return U_e[:, :k_t].contiguous().to(device=self.hw.torch_device, dtype=torch.float32)
+
+        mean_vec = E_f32.mean(dim=0, keepdim=True)  # (1, D)
+        mean_norm = float(mean_vec.norm().item())
+        E_cent = E_f32 - mean_vec  # (C_t, D)
+
+        cols: List[torch.Tensor] = []
+        if mean_norm > 1e-8:
+            cols.append((mean_vec / mean_norm).T)  # (D, 1)
+
+        budget_cent = max(0, max_k - len(cols))
+        if C_t > 1 and budget_cent > 0:
+            U_c, s_c, _ = torch.linalg.svd(E_cent.T, full_matrices=False)  # U_c: (D, min(D, C_t))
+            valid = s_c > 1e-6
+            if bool(valid.any().item()):
+                U_c = U_c[:, valid]
+                s_c = s_c[valid]
+                energies = s_c.pow(2)
+                tot = float(energies.sum().item())
+                if tot > 1e-12:
+                    cum = torch.cumsum(energies, dim=0) / tot
+                    k_c = int((cum < self.vision_orth_cone_energy).sum().item()) + 1
+                    k_c = max(1, min(k_c, int(s_c.numel()), budget_cent))
+                    cols.append(U_c[:, :k_c])
+
+        if not cols:
+            return None
+        basis = torch.cat(cols, dim=1)
+        Q_t, R_t = torch.linalg.qr(basis, mode="reduced")
+        diag_ok = R_t.diagonal().abs() > 1e-5
+        if not bool(diag_ok.any().item()):
+            return None
+        Q_t = Q_t[:, diag_ok][:, :max_k].contiguous()
+        return Q_t.to(device=self.hw.torch_device, dtype=torch.float32)
 
     @torch.no_grad()
     def _init_visual_prototypes(self, task: MTILTaskData) -> torch.Tensor:
@@ -793,7 +833,7 @@ class CLIPContinualTrainer:
                             text_feats = cached_text_feats
 
                         logits = self.fisher_temperature * (img_feats @ text_feats.T)
-                        fisher_loss = F.cross_entropy(logits, labels, label_smoothing=0.1)
+                        fisher_loss = F.cross_entropy(logits, labels)
                         if torch.isfinite(fisher_loss):
                             fisher_loss.backward()
 
@@ -945,9 +985,11 @@ class CLIPContinualTrainer:
         running_vision_orth = 0.0
         steps_done = 0
 
-        # Intra-task Gate EMA (activates on second half of training -> flatter minima, <2.5MB VRAM)
+        # Step-adaptive Intra-task Gate EMA (activates over final steps -> flatter minima, <2.5MB VRAM, no short-task lag)
         ema_enabled = (self.ema_decay > 0.0) and (total_steps >= 4)
         ema_start_step = max(1, int(total_steps * self.ema_start_ratio)) if ema_enabled else total_steps + 1
+        ema_steps_planned = max(1, total_steps - ema_start_step + 1)
+        eff_ema_decay = self._compute_adaptive_ema_decay(self.ema_decay, ema_steps_planned) if ema_enabled else 0.0
         ema_shadow: Optional[List[torch.Tensor]] = None
 
         if torch.cuda.is_available() and self.hw.device.startswith("cuda"):
@@ -1060,12 +1102,12 @@ class CLIPContinualTrainer:
                     scheduler.step()
                     if ema_enabled:
                         next_step = steps_done + 1
-                        if next_step == ema_start_step:
+                        if ema_shadow is None and next_step >= ema_start_step:
                             ema_shadow = [p.detach().clone() for p in trainable_params]
-                        elif next_step > ema_start_step and ema_shadow is not None:
+                        elif ema_shadow is not None:
                             with torch.no_grad():
-                                torch._foreach_mul_(ema_shadow, self.ema_decay)
-                                torch._foreach_add_(ema_shadow, trainable_params, alpha=1.0 - self.ema_decay)
+                                torch._foreach_mul_(ema_shadow, eff_ema_decay)
+                                torch._foreach_add_(ema_shadow, trainable_params, alpha=1.0 - eff_ema_decay)
                 speed.end_step(batch_size=images.shape[0] * self.hw.world_size)
 
                 loss_val = float(task_loss.item())
@@ -1110,6 +1152,7 @@ class CLIPContinualTrainer:
             "anchor_loss": running_anchor / max(steps_done, 1),
             "text_anchor_loss": running_text_anchor / max(steps_done, 1),
             "vision_orth_loss": running_vision_orth / max(steps_done, 1),
+            "cone_k": int(task_cone_q.shape[1]) if task_cone_q is not None else 0,
             "steps": steps_done,
             "step_ms": wall_ms_per_step if steps_done > 0 else speed.ms_per_step,
             "samples_per_sec": speed.samples_per_sec,
@@ -1212,6 +1255,7 @@ class CLIPContinualTrainer:
                 "anchor_loss": train_stats["anchor_loss"],
                 "text_anchor_loss": train_stats["text_anchor_loss"],
                 "vision_orth_loss": train_stats["vision_orth_loss"],
+                "cone_k": train_stats["cone_k"],
                 "eval_self": row_scores[task_idx],
                 "eval_mean_so_far": float(np.mean(row_scores[: task_idx + 1])),
                 "effective_rank": mean_erank,
@@ -1226,7 +1270,8 @@ class CLIPContinualTrainer:
             self.logger.info(
                 f"Task {task_idx + 1}/{T} ({task.name}) done in {duration_sec:.1f}s | "
                 f"Self Acc={row_scores[task_idx]:.2f}% | steps={train_stats['steps']} | "
-                f"loss={train_stats['train_loss']:.3f} | vis_orth={train_stats['vision_orth_loss']:.3f} | "
+                f"loss={train_stats['train_loss']:.3f} | vis_orth={train_stats['vision_orth_loss']:.3f} "
+                f"(cone={train_stats['cone_k']}) | "
                 f"txt_anch={train_stats['text_anchor_loss']:.3f} | "
                 f"erank={mean_erank:.1f} | core={mean_hard_core:.0f} | leak={100.0 * mean_leakage:.1f}% | "
                 f"step={train_stats['step_ms']:.1f}ms | Peak VRAM={train_stats['peak_vram_mb']:.0f}MB"

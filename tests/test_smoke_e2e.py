@@ -752,16 +752,22 @@ def test_multi_template_text_training_and_group1_config_fixes(tmp_path: Path):
     assert int(cfg["adapter"]["r_null"]) == 768
     assert int(cfg["adapter"]["text_r_null"]) == 512
     assert cfg["adapter"]["time_scaling"] == "sqrt"
-    assert float(cfg["adapter"]["hard_core_energy"]) >= 0.85
-    assert float(cfg["adapter"]["vision_orth_gamma"]) > 0.0
-    assert float(cfg["adapter"]["vision_orth_prev_gamma"]) > 0.0
+    assert float(cfg["adapter"]["hard_core_energy"]) == pytest.approx(0.65)
+    assert float(cfg["adapter"]["hard_core_damping"]) == pytest.approx(0.95)
+    assert float(cfg["adapter"]["max_hard_core_ratio"]) == pytest.approx(0.25)
+    assert float(cfg["adapter"]["vision_orth_gamma"]) == pytest.approx(0.5)
+    assert float(cfg["adapter"]["vision_orth_prev_gamma"]) == pytest.approx(0.25)
+    assert float(cfg["adapter"]["vision_orth_cone_energy"]) == pytest.approx(0.99)
+    assert float(cfg["adapter"]["vision_orth_max_cone_ratio"]) == pytest.approx(0.65)
     assert float(cfg["adapter"]["pretrained_energy_vision"]) == pytest.approx(0.85)
     assert float(cfg["adapter"]["pretrained_energy_text"]) == pytest.approx(0.20)
-    assert 0.85 <= float(cfg["adapter"]["merge_denoising_energy"]) < 1.0
+    assert float(cfg["adapter"]["merge_denoising_energy"]) == pytest.approx(1.0)
     assert cfg["adapter"]["merge_denoising_mode"] == "garrote"
     assert cfg["training"]["cov_mode"] == "fisher"
-    assert float(cfg["training"]["label_smoothing"]) == pytest.approx(0.1)
-    assert float(cfg["training"]["ema_decay"]) > 0.9
+    assert float(cfg["training"]["fisher_temperature"]) == pytest.approx(35.0)
+    assert float(cfg["training"]["label_smoothing"]) == pytest.approx(0.0)
+    assert float(cfg["training"]["ema_decay"]) == pytest.approx(0.99)
+    assert float(cfg["training"]["ema_start_ratio"]) == pytest.approx(0.7)
     assert int(cfg["training"]["epochs_per_task"]) == 10
     assert cfg["training"]["max_steps_per_task"] is None
     assert cfg["training"]["early_stop_loss"] is None
@@ -1151,3 +1157,67 @@ def test_sns_quanta_pp_e2e_fisher_orth_kd_ema_garrote_and_cls_resume(tmp_path: P
     assert out2["zero_shot_scores"] == out["zero_shot_scores"]
     assert set(trainer2._visual_prototypes.keys()) == expected_names
     assert trainer2.registry.hard_core_energy == pytest.approx(0.90)
+
+
+def test_centered_semantic_cone_and_step_adaptive_ema(tmp_path: Path):
+    """Verify SNS-QuanTA++ v2.1 fixes:
+    1. Centered SVD `_build_task_semantic_cone` preserves ALL inter-class discriminative directions
+       even when shared prompt prefixes give >0.92 pairwise cosine similarity (like Aircraft/DTD).
+    2. `_compute_adaptive_ema_decay` prevents short-task lag (Flowers 320 steps, DTD 590 steps)
+       so initial Epoch-7 weight decays to <1% before post-task merge."""
+    torch.manual_seed(0)
+    D, C_t, K_disc = 64, 24, 10
+    # Construct fine-grained prototypes: strong shared prefix mean (norm 3.0) + 10 discriminative axes (norm ~0.6)
+    Q_true, _ = torch.linalg.qr(torch.randn(D, K_disc + 1))
+    mean_dir = Q_true[:, :1]  # (D, 1)
+    disc_dirs = Q_true[:, 1:]  # (D, 10)
+    coeffs = torch.randn(C_t, K_disc)
+    coeffs = coeffs - coeffs.mean(dim=0, keepdim=True)
+    raw = 3.0 * mean_dir.T + 0.25 * (coeffs @ disc_dirs.T)
+    E_fine = F.normalize(raw, dim=-1)  # pairwise cosine > 0.92!
+
+    # Confirm uncentered SVD at 0.95 would fail catastrophically (k <= 2)
+    _, s_unc, _ = torch.linalg.svd(E_fine.T, full_matrices=False)
+    k_unc = int((torch.cumsum(s_unc.pow(2), 0) / s_unc.pow(2).sum() < 0.95).sum().item()) + 1
+    assert k_unc <= 2, f"Expected uncentered SVD to collapse on shared-prefix prompts, got k_unc={k_unc}"
+
+    # Build minimal trainer shell with Centered SVD cone
+    hw = detect_hardware("fp32")
+    model = SyntheticDualEncoder(hidden_dim=D, num_layers=1, image_size=16).to(hw.torch_device)
+    inject_adapters(model, method="sns_quanta", target_modules=["q_proj"], prefix_filter="vision_model", per_dim_features=[4, 4, 2, 2], r_null=16)
+    task = MTILTaskData(
+        name="FineGrained",
+        train_dataset=SyntheticMTILDataset(num_samples=8, num_classes=C_t, image_size=16, seed=0),
+        test_dataset=SyntheticMTILDataset(num_samples=8, num_classes=C_t, image_size=16, seed=1),
+        class_names=[f"c{i}" for i in range(C_t)],
+        templates=["{}"],
+    )
+    trainer = CLIPContinualTrainer(
+        model=model,
+        tasks=[task],
+        hw=hw,
+        config={
+            "method": "sns_quanta",
+            "vision_orth_gamma": 0.5,
+            "vision_orth_cone_energy": 0.99,
+            "vision_orth_max_cone_ratio": 0.65,
+            "seed": 0,
+        },
+        logger=ExperimentLogger(str(tmp_path / "cone"), experiment_name="cone"),
+        text_encoder_fn=lambda _t, dev: E_fine.to(dev),
+    )
+    Q_t = trainer._build_task_semantic_cone(task)
+    assert Q_t is not None
+    # Must retain mean + all 10 inter-class discriminative directions!
+    assert Q_t.shape == (D, K_disc + 1)
+    assert (Q_t.T @ Q_t - torch.eye(K_disc + 1)).abs().max().item() < 1e-5
+    # Residual of EVERY fine-grained class prototype outside span(Q_t) must be ~0!
+    proj_E = (E_fine @ Q_t) @ Q_t.T
+    assert (E_fine - proj_E).norm(dim=-1).max().item() < 1e-4
+
+    # Verify Step-Adaptive EMA decay across Flowers (96 EMA steps), DTD (177), Aircraft (315), CIFAR100 (2346)
+    for ema_steps in (96, 177, 315):
+        d = CLIPContinualTrainer._compute_adaptive_ema_decay(0.99, ema_steps)
+        assert d < 0.99
+        assert (d ** ema_steps) < 0.01, f"Stale initial weight too large ({d**ema_steps:.4f}) for {ema_steps} steps"
+    assert CLIPContinualTrainer._compute_adaptive_ema_decay(0.99, 2346) == pytest.approx(0.99)

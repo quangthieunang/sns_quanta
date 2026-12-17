@@ -40,22 +40,22 @@ adapter:
   vision_mlp_per_dim_features: [8, 8, 8, 6]  # Vision MLP fc1 (768->3072) -> 19,200 params/layer (0.115M across 6 layers)
   text_per_dim_features: [8, 4, 4, 4]   # Text Attn d=512 -> 3,840 params/layer (0.184M across 48 layers)
   init_mode: orthogonal        # Unitary/Orthogonal Quantum Gates (||S||_2 = 1.0, dynamical isometry)
-  alpha: 0.55                  # Calibrated Vision Attn base scale (paired with deep MLP fc1 + orth-KD)
+  alpha: 0.65                  # Full R3-level Vision Attn plasticity (paired with deep MLP fc1 + Centered Orth-KD)
   vision_mlp_alpha: 0.35       # Balanced Deep Vision FFN scale (accounts for 4x fc1 output expansion)
-  text_alpha: 0.22             # Balanced Full-12-block Text Encoder scale
+  text_alpha: 0.25             # Full R3-level Text Encoder plasticity across all 12 blocks
   alpha_schedule: shallow_to_deep  # Exact block-aligned depth scaling (KeepLoRA++ Eq. 9)
   alpha_min_ratio: 0.2         # Optimal gamma=0.2 (shallowest block gets 20% of deepest block update)
   depth_global_indexing: true  # Anchors blk_min=0 so partial deep subsets (e.g. layers 6..11) keep true global depth
-  proj_alpha_scale: null       # Clean uniform q/k/v/out block scaling (V11 protected by Fisher + orth-KD + mu=0.02)
+  proj_alpha_scale: null       # Clean uniform q/k/v/out block scaling (V11 protected by Fisher + orth-KD + mu=0.015)
 
-  # Pillar 1: Full-Spectrum Dual-Subspace + Hybrid Hard-Core / Soft-Tail Fisher Spectral Gate
+  # Pillar 1: Full-Spectrum Dual-Subspace + Compact Hybrid Hard-Core / Soft-Tail Fisher Spectral Gate
   r_null: 768                  # Full-Spectrum Dual-Subspace on Vision Attn (1-GEMM via P_proj)
   vision_mlp_r_null: 768       # Full-Spectrum Dual-Subspace on Vision MLP fc1 (d_in=768 -> 1-GEMM via P_proj)
   text_r_null: 512             # Full-Spectrum Dual-Subspace on Text Attn (1-GEMM via P_proj)
-  damping_lambda: 2.0          # Generous Soft-Tail Tikhonov lambda so non-causal dims stay wide open at Task 10-11
-  hard_core_energy: 0.90       # Locks compact causal Fisher core covering 90% Fisher risk at >= 0.99 damping
-  hard_core_damping: 0.99      # Near-hard protection on causal past-task Fisher core (<0.01% squared leakage)
-  max_hard_core_ratio: 0.45    # Hard safety cap: guarantees >= 55% of W_p^perp stays open for late-task plasticity
+  damping_lambda: 1.2          # Balanced Soft-Tail Tikhonov lambda paired with compact Fisher core
+  hard_core_energy: 0.65       # Locks compact top-65% causal Fisher core (prevents locking 95-129 dims too early)
+  hard_core_damping: 0.95      # Strong protection on compact Fisher core (<0.25% squared leakage) without freezing late tasks
+  max_hard_core_ratio: 0.25    # Hard safety cap: guarantees >= 75% of W_p^perp stays wide open for late-task plasticity
   tail_floor_damping: false
   pretrained_energy_vision: 0.85  # Exact SVD W_p hard-invariance on Vision Attn & MLP (matches KeepLoRA++ eps_w=0.85)
   pretrained_energy_text: 0.20    # Exact SVD W_p hard-invariance on Full-12 Text (matches KeepLoRA++ eps_w=0.20)
@@ -63,17 +63,18 @@ adapter:
   trace_normalize: true        # Scale-invariant trace normalization
   time_scaling: sqrt           # lambda_eff = sqrt(t-1) * lambda
 
-  # Pillar 2: Dual Geometric Anchoring & Rehearsal-Free Orthogonal Semantic Distillation
-  anchor_mu: 0.020             # Disciplined Tensor-Anchor regularization (prevents ||T-S||^2 overshoot)
+  # Pillar 2: Dual Geometric Anchoring & Rehearsal-Free Centered Orthogonal Semantic Distillation
+  anchor_mu: 0.015             # Sweet-spot Tensor-Anchor regularization (preserves plasticity while bounding ||T-S||^2)
   text_anchor_gamma: 0.05      # Gentle Text prototype stabilizer (prevents drift without freezing Text)
-  vision_orth_gamma: 2.0       # Task-0 orthogonal complement visual anchor (0 penalty inside Task t's text cone Q_t)
-  vision_orth_prev_gamma: 1.0  # Task-(t-1) orthogonal complement visual anchor (double anti-forgetting for t >= 2)
-  vision_orth_cone_energy: 0.95    # SVD energy defining Task t's active text semantic cone Q_t
-  vision_orth_max_cone_ratio: 0.50 # Guarantees >= 50% of 512-D semantic space stays anchored even on SUN397
+  vision_orth_gamma: 0.5       # Calibrated Task-0 orthogonal visual anchor (avoids CLIP Modality Gap over-pull)
+  vision_orth_prev_gamma: 0.25 # Calibrated Task-(t-1) orthogonal visual anchor for t >= 2
+  vision_orth_cone_energy: 0.99    # Centered SVD retaining 99% pure inter-class discriminative variance + mean
+  vision_orth_max_cone_ratio: 0.65 # Keeps 100% of fine-grained class directions free while anchoring >=35% even on SUN397
 
-  # Pillar 4: Non-Negative Garrote Spectral Denoising on Merge (clears Kronecker noise tail, keeps adaptive high rank)
-  merge_denoising_energy: 0.95
-  merge_denoising_mode: garrote    # hard | garrote | soft_svt
+  # Pillar 4: Exact Lossless FP32 Merge (QuanTA delta_W is genuinely flat high-rank erank~380-410;
+  # Garrote/Soft-SVT denoising remains supported as ablation via merge_denoising_energy < 1.0)
+  merge_denoising_energy: 1.0
+  merge_denoising_mode: garrote    # hard | garrote | soft_svt (active when merge_denoising_energy < 1.0)
 
   # Optional Track-2 prototype head (KeepLoRA++_cls parity; keep false for 0% inference overhead Track 1)
   use_visual_prototypes: false
@@ -108,13 +109,13 @@ training:
   num_workers: 2               # Per process (2x2 = 4 workers under 2x T4 DDP; persistent_workers=True)
   lr: 1.0e-3                   # Matched to KeepLoRA / KeepLoRA++ (lr=1e-3, AdamW)
   weight_decay: 0.0            # MUST be 0.0 for QuanTA (Tensor-Anchor pulls T -> S, not T -> 0)
-  label_smoothing: 0.1         # Prevents logit_scale=100 extreme-norm overfitting on small datasets
-  ema_decay: 0.995             # Intra-task Gate EMA (flatter minima, +generalization, <2.5MB VRAM, 0 inference cost)
-  ema_start_ratio: 0.5         # Activates Gate EMA across the final 50% of training steps per task
+  label_smoothing: 0.0         # Exact 1-to-1 parity with KeepLoRA++ & R3 (preserves crisp fine-grained margins at logit_scale=100)
+  ema_decay: 0.99              # Step-adaptive Intra-task Gate EMA (auto-caps decay on short tasks so <1% lag from start)
+  ema_start_ratio: 0.7         # Activates Gate EMA across final 30% of steps (Epochs 7..10 during cosine LR annealing)
   warmup_ratio: 0.05
   max_grad_norm: 1.0
   cov_mode: fisher             # fisher (Sensitivity-Weighted Causal Fisher) | input (unweighted X^T X)
-  fisher_temperature: 15.0     # Smooth Fisher temperature so 99%-accurate tasks keep non-vanishing causal signal
+  fisher_temperature: 35.0     # Sharp non-saturating Fisher temperature on CLIP cosines (0.20..0.32 -> focuses on confusable classes)
   cov_max_samples: 2048        # Stratified subset D_tilde_t (<= 2,048 imgs)
   cov_eps: 1.0e-6
   eigh_device: auto            # auto | cpu | cuda:0
