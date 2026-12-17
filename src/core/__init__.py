@@ -1,6 +1,6 @@
 """Core mathematical and architectural components of SNS-QuanTA."""
 
-from .covariance import CovarianceCollector, SharedCovarianceRegistry
+from .covariance import CovarianceCollector, FisherCovarianceCollector, SharedCovarianceRegistry
 from .injector import (
     DecomposedMultiheadAttention,
     LoRALinear,
@@ -28,6 +28,7 @@ __all__ = [
     "SNSQuanTALinear",
     "SharedCovarianceRegistry",
     "CovarianceCollector",
+    "FisherCovarianceCollector",
     "DecomposedMultiheadAttention",
     "LoRALinear",
     "decompose_openai_clip_attention",

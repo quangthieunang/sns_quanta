@@ -154,8 +154,10 @@ def main(args: argparse.Namespace) -> Dict[str, Any]:
         alpha_min_ratio = float(cfg["adapter"].get("alpha_min_ratio", 0.5))
         init_mode = str(cfg["adapter"].get("init_mode", "kaiming"))
         merge_denoising_energy = float(cfg["adapter"].get("merge_denoising_energy", 1.0))
+        merge_denoising_mode = str(cfg["adapter"].get("merge_denoising_mode", "hard"))
         dense_projector_max_dim = int(cfg["adapter"].get("dense_projector_max_dim", 1024))
         proj_alpha_scale = cfg["adapter"].get("proj_alpha_scale", None)
+        depth_global_indexing = bool(cfg["adapter"].get("depth_global_indexing", True))
 
         inject_adapters(
             model=model,
@@ -171,6 +173,7 @@ def main(args: argparse.Namespace) -> Dict[str, Any]:
             quanta_dropout=cfg["adapter"].get("quanta_dropout", 0.0),
             init_mode=init_mode,
             merge_denoising_energy=merge_denoising_energy,
+            merge_denoising_mode=merge_denoising_mode,
             lora_r=lora_r,
             lora_alpha=lora_alpha,
             lora_dropout=cfg["adapter"].get("lora_dropout", 0.0),
@@ -182,9 +185,48 @@ def main(args: argparse.Namespace) -> Dict[str, Any]:
             freeze_base=True,
             min_layer_idx=cfg["model"].get("vision_min_layer_idx", None),
             proj_alpha_scale=proj_alpha_scale,
+            depth_global_indexing=depth_global_indexing,
         )
 
-        # Optional Phase 2 Dual-Encoder adaptation: protected deep Text Encoder adapters
+        # Optional SNS-QuanTA++ Deep Vision MLP/FFN adaptation (e.g. fc1 on layers 6..11, d_in=768 -> 0.115M params)
+        adapt_vision_mlp = (not args.synthetic) and bool(cfg["model"].get("adapt_vision_mlp", False))
+        if adapt_vision_mlp:
+            vmlp_targets = cfg["model"].get("vision_mlp_target_modules", ["fc1"])
+            vmlp_min_layer = cfg["model"].get("vision_mlp_min_layer_idx", 6)
+            vmlp_max_layer = cfg["model"].get("vision_mlp_max_layer_idx", None)
+            vmlp_per_dim = cfg["adapter"].get("vision_mlp_per_dim_features", None)
+            vmlp_alpha = float(cfg["adapter"].get("vision_mlp_alpha", 0.35))
+            vmlp_r_null = int(cfg["adapter"].get("vision_mlp_r_null", r_null))
+            inject_adapters(
+                model=model,
+                method=method,
+                target_modules=vmlp_targets,
+                prefix_filter=prefix_filter,
+                per_dim_features=vmlp_per_dim,
+                alpha=vmlp_alpha,
+                alpha_schedule=alpha_schedule,
+                alpha_min_ratio=alpha_min_ratio,
+                r_null=vmlp_r_null,
+                damping_lambda=damping_lambda,
+                quanta_dropout=cfg["adapter"].get("quanta_dropout", 0.0),
+                init_mode=init_mode,
+                merge_denoising_energy=merge_denoising_energy,
+                merge_denoising_mode=merge_denoising_mode,
+                lora_r=lora_r,
+                lora_alpha=lora_alpha,
+                lora_dropout=cfg["adapter"].get("lora_dropout", 0.0),
+                share_qkv_covariance=False,
+                fp32_master=cfg["adapter"].get("fp32_master", True),
+                materialize_threshold=cfg["adapter"].get("materialize_threshold", 2048),
+                dense_projector_max_dim=dense_projector_max_dim,
+                use_opt_einsum=cfg["adapter"].get("use_opt_einsum", True),
+                freeze_base=False,
+                min_layer_idx=vmlp_min_layer,
+                max_layer_idx=vmlp_max_layer,
+                depth_global_indexing=depth_global_indexing,
+            )
+
+        # Optional Phase 2 Dual-Encoder adaptation: Text Encoder adapters (Option 2B: full 12 blocks or 2A: 6..11)
         adapt_text = (not args.synthetic) and bool(cfg["model"].get("adapt_text_encoder", False))
         if adapt_text:
             text_prefix = cfg["model"].get(
@@ -194,7 +236,7 @@ def main(args: argparse.Namespace) -> Dict[str, Any]:
             text_targets = cfg["model"].get("text_target_modules", ["q_proj", "v_proj"])
             text_min_layer_idx = cfg["model"].get("text_min_layer_idx", None)
             text_per_dim = cfg["adapter"].get("text_per_dim_features", None)
-            text_alpha = float(cfg["adapter"].get("text_alpha", 0.15))
+            text_alpha = float(cfg["adapter"].get("text_alpha", 0.25))
             text_r_null = int(cfg["adapter"].get("text_r_null", 512))
             inject_adapters(
                 model=model,
@@ -210,6 +252,7 @@ def main(args: argparse.Namespace) -> Dict[str, Any]:
                 quanta_dropout=cfg["adapter"].get("quanta_dropout", 0.0),
                 init_mode=init_mode,
                 merge_denoising_energy=merge_denoising_energy,
+                merge_denoising_mode=merge_denoising_mode,
                 lora_r=lora_r,
                 lora_alpha=lora_alpha,
                 lora_dropout=cfg["adapter"].get("lora_dropout", 0.0),
@@ -220,6 +263,7 @@ def main(args: argparse.Namespace) -> Dict[str, Any]:
                 use_opt_einsum=cfg["adapter"].get("use_opt_einsum", True),
                 freeze_base=False,
                 min_layer_idx=text_min_layer_idx,
+                depth_global_indexing=depth_global_indexing,
             )
 
         eigh_dev = cfg["training"].get("eigh_device", "auto")
@@ -233,12 +277,45 @@ def main(args: argparse.Namespace) -> Dict[str, Any]:
             if args.text_anchor_gamma is not None
             else float(cfg["adapter"].get("text_anchor_gamma", 0.0))
         )
+        vision_orth_gamma = (
+            args.vision_orth_gamma
+            if args.vision_orth_gamma is not None
+            else float(cfg["adapter"].get("vision_orth_gamma", 0.0))
+        )
+        vision_orth_prev_gamma = (
+            args.vision_orth_prev_gamma
+            if args.vision_orth_prev_gamma is not None
+            else float(cfg["adapter"].get("vision_orth_prev_gamma", 0.0))
+        )
+        hard_core_energy = (
+            args.hard_core_energy
+            if args.hard_core_energy is not None
+            else float(cfg["adapter"].get("hard_core_energy", 0.0))
+        )
+        cov_mode = args.cov_mode or str(cfg["training"].get("cov_mode", "input"))
+        use_visual_prototypes = bool(
+            args.use_visual_prototypes or cfg["adapter"].get("use_visual_prototypes", False)
+        )
         time_scaling = args.time_scaling or cfg["adapter"].get("time_scaling", "none")
 
         train_cfg = {
             "method": method,
             "anchor_mu": anchor_mu,
             "text_anchor_gamma": 0.0 if args.synthetic else text_anchor_gamma,
+            "vision_orth_gamma": 0.0 if args.synthetic else vision_orth_gamma,
+            "vision_orth_prev_gamma": 0.0 if args.synthetic else vision_orth_prev_gamma,
+            "vision_orth_cone_energy": float(cfg["adapter"].get("vision_orth_cone_energy", 0.95)),
+            "vision_orth_max_cone_ratio": float(cfg["adapter"].get("vision_orth_max_cone_ratio", 0.50)),
+            "label_smoothing": float(cfg["training"].get("label_smoothing", 0.0)),
+            "ema_decay": float(cfg["training"].get("ema_decay", 0.0)),
+            "ema_start_ratio": float(cfg["training"].get("ema_start_ratio", 0.5)),
+            "cov_mode": "input" if args.synthetic else cov_mode,
+            "fisher_temperature": float(cfg["training"].get("fisher_temperature", 15.0)),
+            "hard_core_energy": 0.0 if args.synthetic else hard_core_energy,
+            "hard_core_damping": float(cfg["adapter"].get("hard_core_damping", 0.99)),
+            "max_hard_core_ratio": float(cfg["adapter"].get("max_hard_core_ratio", 0.45)),
+            "use_visual_prototypes": False if args.synthetic else use_visual_prototypes,
+            "proto_eval_alpha": float(cfg["adapter"].get("proto_eval_alpha", 0.5)),
             "eval_zero_shot": bool(cfg["training"].get("eval_zero_shot", True)),
             "cache_frozen_text_layers": bool(cfg["training"].get("cache_frozen_text_layers", True)),
             "lr": args.lr if args.lr is not None else cfg["training"]["lr"],
@@ -303,6 +380,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--damping-lambda", type=float, default=None)
     parser.add_argument("--anchor-mu", type=float, default=None)
     parser.add_argument("--text-anchor-gamma", type=float, default=None)
+    parser.add_argument("--vision-orth-gamma", type=float, default=None)
+    parser.add_argument("--vision-orth-prev-gamma", type=float, default=None)
+    parser.add_argument("--hard-core-energy", type=float, default=None)
+    parser.add_argument("--cov-mode", type=str, choices=["input", "fisher"], default=None)
+    parser.add_argument("--use-visual-prototypes", action="store_true", help="Enable SNS-QuanTA++_cls prototype head")
     parser.add_argument("--time-scaling", type=str, choices=["none", "sqrt", "linear"], default=None)
     parser.add_argument("--projection-mode", type=str, choices=["soft", "hard", "none"], default=None)
     parser.add_argument("--precision", type=str, default=None)

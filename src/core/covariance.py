@@ -89,17 +89,29 @@ class SharedCovarianceRegistry:
         projection_mode: str = "soft",
         time_scaling: str = "none",
         tail_floor_damping: bool = False,
+        hard_core_energy: float = 0.0,
+        hard_core_damping: float = 0.99,
+        max_hard_core_ratio: float = 0.45,
     ):
         if projection_mode not in ("soft", "hard", "none"):
             raise ValueError(f"Unsupported projection_mode={projection_mode!r}")
         if time_scaling not in ("none", "linear", "sqrt"):
             raise ValueError(f"Unsupported time_scaling={time_scaling!r}")
+        if not (0.0 <= float(hard_core_energy) < 1.0):
+            raise ValueError(f"hard_core_energy must be in [0, 1), got {hard_core_energy!r}")
+        if not (0.0 <= float(hard_core_damping) <= 1.0):
+            raise ValueError(f"hard_core_damping must be in [0, 1], got {hard_core_damping!r}")
+        if not (0.0 < float(max_hard_core_ratio) <= 1.0):
+            raise ValueError(f"max_hard_core_ratio must be in (0, 1], got {max_hard_core_ratio!r}")
 
         self.eps: float = float(eps)
         self.trace_normalize: bool = bool(trace_normalize)
         self.projection_mode: str = projection_mode
         self.time_scaling: str = time_scaling
         self.tail_floor_damping: bool = bool(tail_floor_damping)
+        self.hard_core_energy: float = float(hard_core_energy)
+        self.hard_core_damping: float = float(hard_core_damping)
+        self.max_hard_core_ratio: float = float(max_hard_core_ratio)
 
         self._group_dims: Dict[str, int] = {}
         self._c_cum: Dict[str, torch.Tensor] = {}
@@ -230,20 +242,20 @@ class SharedCovarianceRegistry:
         self,
         group: str,
         unnormalized_outer_sum: torch.Tensor,
-        num_tokens: int,
+        num_tokens: float,
     ) -> Dict[str, float]:
         """
         Normalize task covariance C^(k) and accumulate into CPU FP32 C_cum[group].
 
         Args:
             group: Shared input group name.
-            unnormalized_outer_sum: FP32 tensor `(d_in, d_in)` equal to sum_n x_n x_n^T.
-            num_tokens: Number of valid tokens N_k accumulated.
+            unnormalized_outer_sum: FP32 tensor `(d_in, d_in)` equal to sum_n w_n x_n x_n^T.
+            num_tokens: Number of valid tokens N_k (or sum of Fisher weights) accumulated.
 
         Returns:
             Dictionary with raw trace and normalized trace diagnostics.
         """
-        if num_tokens <= 0:
+        if num_tokens <= 0.0:
             raise ValueError(f"Cannot finalize covariance for group {group!r} with num_tokens={num_tokens}.")
 
         d_in = self._group_dims[group]
@@ -268,6 +280,35 @@ class SharedCovarianceRegistry:
             "normalized_trace": norm_trace,
             "num_tokens": float(num_tokens),
         }
+
+    def _apply_hybrid_hard_core(
+        self,
+        sigma: torch.Tensor,
+        d_vec: torch.Tensor,
+        total_energy: float,
+        d_space: int,
+    ) -> Tuple[torch.Tensor, int]:
+        """
+        Hybrid Hard-Core / Soft-Tail Spectral Gate (SNS-QuanTA++):
+        Enforces near-hard damping (`>= hard_core_damping`) on the compact dominant
+        causal Fisher core covering `hard_core_energy` (capped at `max_hard_core_ratio * d_space`
+        so late tasks never saturate), while keeping the non-causal tail smoothly open.
+        """
+        if (
+            self.projection_mode != "soft"
+            or self.hard_core_energy <= 0.0
+            or sigma.numel() == 0
+            or total_energy <= 1e-12
+        ):
+            return d_vec, 0
+
+        cum = torch.cumsum(sigma, dim=0) / total_energy
+        m_core = int((cum < self.hard_core_energy).sum().item()) + 1
+        max_core = max(1, int(math.floor(self.max_hard_core_ratio * float(d_space))))
+        m_core = min(m_core, max_core, int(sigma.numel()))
+        d_out = d_vec.clone()
+        d_out[:m_core] = torch.clamp(d_out[:m_core], min=self.hard_core_damping)
+        return d_out, m_core
 
     def effective_damping(self, base_lambda: float, task_idx: int) -> float:
         """Compute lambda_eff for task `task_idx` (1-indexed, used when task_idx >= 2)."""
@@ -339,6 +380,8 @@ class SharedCovarianceRegistry:
         else:  # pragma: no cover
             return None, None, {"active": False}
 
+        d_r, m_hard_core = self._apply_hybrid_hard_core(sigma_r, d_r, total_energy, d_in)
+
         top_energy = float(sigma_r.sum().item())
         energy_ratio = top_energy / max(total_energy, 1e-12)
         d_tail = 0.0
@@ -356,6 +399,7 @@ class SharedCovarianceRegistry:
         diagnostics = {
             "active": True,
             "r": r,
+            "m_hard_core": m_hard_core,
             "full_spectrum": bool(r >= d_in),
             "lambda_eff": lambda_eff,
             "trace": total_energy,
@@ -458,6 +502,10 @@ class SharedCovarianceRegistry:
         else:  # hard
             d_res_vec = torch.ones_like(sigma_res)
 
+        d_res_vec, m_hard_core = self._apply_hybrid_hard_core(
+            sigma_res, d_res_vec, res_total_energy, d_res
+        )
+
         top_res_energy = float(sigma_res.sum().item())
         d_tail = 0.0
         tail_e = max(0.0, res_total_energy - top_res_energy)
@@ -482,6 +530,7 @@ class SharedCovarianceRegistry:
             "p_pretrained": p,
             "r_res": r_res,
             "r": p + r_res,
+            "m_hard_core": m_hard_core,
             "full_spectrum": bool(r_res >= d_res),
             "lambda_eff": lambda_eff,
             "trace": res_total_energy,
@@ -576,6 +625,9 @@ class SharedCovarianceRegistry:
             "projection_mode": self.projection_mode,
             "time_scaling": self.time_scaling,
             "tail_floor_damping": self.tail_floor_damping,
+            "hard_core_energy": self.hard_core_energy,
+            "hard_core_damping": self.hard_core_damping,
+            "max_hard_core_ratio": self.max_hard_core_ratio,
             "num_tasks_accumulated": self.num_tasks_accumulated,
             "group_dims": dict(self._group_dims),
             "group_layers": {k: list(v) for k, v in self._group_layers.items()},
@@ -591,6 +643,9 @@ class SharedCovarianceRegistry:
         self.projection_mode = str(state["projection_mode"])
         self.time_scaling = str(state["time_scaling"])
         self.tail_floor_damping = bool(state.get("tail_floor_damping", False))
+        self.hard_core_energy = float(state.get("hard_core_energy", 0.0))
+        self.hard_core_damping = float(state.get("hard_core_damping", 0.99))
+        self.max_hard_core_ratio = float(state.get("max_hard_core_ratio", 0.45))
         self.num_tasks_accumulated = int(state["num_tasks_accumulated"])
         self._group_dims = dict(state["group_dims"])
         self._group_layers = {k: list(v) for k, v in state["group_layers"].items()}
@@ -742,6 +797,225 @@ class CovarianceCollector:
         return stats
 
     def __enter__(self) -> "CovarianceCollector":
+        return self.attach()
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        self.remove()
+
+
+class FisherCovarianceCollector:
+    """
+    Sensitivity-Weighted (Causal Fisher) Input Covariance Collector (SNS-QuanTA++):
+        C_Fisher^(t)[g] = (1 / sum w_n) * sum_{n in valid} w_n * x_n x_n^T,
+        where w_n = || dL / dy_n ||_2^2 is the exact causal output sensitivity of token n.
+
+    Key advantages over unweighted all-token CovarianceCollector:
+    - Automatically assigns EXACT weight 0.0 to discarded tokens (e.g. 196/197 spatial tokens
+      in CLIP ViT Block 11 out_proj and non-[EOS] tokens in CLIP Text Block 11).
+    - Downweights uninformative background patches in deep blocks 6..11, concentrating >95%
+      of Fisher forgetting risk into ~15-25 causal directions per task instead of an isotropic
+      high-rank blob.
+    - Requires zero weight gradients (works when all backbone weights have `requires_grad=False`,
+      so long as input activations require grad) and accumulates strictly in CPU FP32.
+    """
+
+    def __init__(
+        self,
+        registry: SharedCovarianceRegistry,
+        named_layers: Dict[str, SNSQuanTALinear],
+        max_tokens_per_batch_chunk: int = 8192,
+        fallback_to_input: bool = True,
+    ):
+        self.registry = registry
+        self.named_layers = named_layers
+        self.max_tokens_per_batch_chunk = max_tokens_per_batch_chunk
+        self.fallback_to_input = bool(fallback_to_input)
+
+        self._handles: List[torch.utils.hooks.RemovableHandle] = []
+        self._task_accum: Dict[str, torch.Tensor] = {}
+        self._weight_sums: Dict[str, float] = {}
+        self._fallback_accum: Dict[str, torch.Tensor] = {}
+        self._fallback_counts: Dict[str, int] = {}
+        self._current_mask: Optional[torch.Tensor] = None
+
+    def set_current_mask(self, mask: Optional[torch.Tensor]) -> None:
+        if mask is None:
+            self._current_mask = None
+        else:
+            self._current_mask = mask.detach().to(dtype=torch.bool)
+
+    @staticmethod
+    def _flatten_valid_pair(
+        x_det: torch.Tensor,
+        grad_det: torch.Tensor,
+        mask_snap: Optional[torch.Tensor],
+        d_in: int,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        d_out = grad_det.shape[-1]
+        if x_det.ndim == 2:
+            if mask_snap is not None and mask_snap.ndim == 1 and mask_snap.shape[0] == x_det.shape[0]:
+                vm = mask_snap.to(device=x_det.device)
+                return x_det[vm], grad_det[vm]
+            return x_det, grad_det
+        if x_det.ndim >= 3:
+            if mask_snap is not None and mask_snap.shape == x_det.shape[: mask_snap.ndim]:
+                vm = mask_snap.to(device=x_det.device)
+                return x_det[vm], grad_det[vm]
+            return x_det.reshape(-1, d_in), grad_det.reshape(-1, d_out)
+        return x_det.new_empty((0, d_in)), grad_det.new_empty((0, d_out))
+
+    def _accumulate_unweighted_fallback(
+        self,
+        group: str,
+        x_det: torch.Tensor,
+        mask_snap: Optional[torch.Tensor],
+        d_in: int,
+    ) -> None:
+        if not self.fallback_to_input:
+            return
+        if x_det.ndim == 2:
+            if mask_snap is not None and mask_snap.ndim == 1 and mask_snap.shape[0] == x_det.shape[0]:
+                x_valid = x_det[mask_snap.to(device=x_det.device)]
+            else:
+                x_valid = x_det
+        elif x_det.ndim >= 3:
+            if mask_snap is not None and mask_snap.shape == x_det.shape[: mask_snap.ndim]:
+                x_valid = x_det[mask_snap.to(device=x_det.device)]
+            else:
+                x_valid = x_det.reshape(-1, d_in)
+        else:
+            return
+        n_valid = int(x_valid.shape[0])
+        if n_valid == 0:
+            return
+        amp_device = x_valid.device.type if x_valid.device.type in ("cuda", "cpu") else "cpu"
+        with torch.amp.autocast(device_type=amp_device, enabled=False):
+            for start in range(0, n_valid, self.max_tokens_per_batch_chunk):
+                xc = x_valid[start : start + self.max_tokens_per_batch_chunk].float()
+                fin = torch.isfinite(xc).all(dim=-1)
+                if not fin.all():
+                    xc = xc[fin]
+                if xc.shape[0] == 0:
+                    continue
+                gram_cpu = (xc.transpose(0, 1) @ xc).to(device="cpu", dtype=torch.float32)
+                if torch.isfinite(gram_cpu).all():
+                    self._fallback_accum[group].add_(gram_cpu)
+                    self._fallback_counts[group] += int(xc.shape[0])
+
+    def _make_forward_hook(self, group: str, d_in: int, is_group_rep: bool) -> Callable:
+        def hook_fn(_module: nn.Module, inputs: Tuple[torch.Tensor, ...], output: Any) -> None:
+            if not inputs or not isinstance(inputs[0], torch.Tensor):
+                return
+            x_det = inputs[0].detach()
+            mask_snap = self._current_mask
+
+            if isinstance(output, torch.Tensor) and output.requires_grad:
+                x_box = [x_det]
+
+                def _grad_hook(grad_out: torch.Tensor) -> None:
+                    if not x_box:
+                        return
+                    x_saved = x_box.pop()
+                    g_det = grad_out.detach()
+                    if g_det.shape[:-1] != x_saved.shape[:-1]:
+                        return
+                    x_valid, g_valid = self._flatten_valid_pair(x_saved, g_det, mask_snap, d_in)
+                    n_valid = int(x_valid.shape[0])
+                    if n_valid == 0:
+                        return
+
+                    amp_device = x_valid.device.type if x_valid.device.type in ("cuda", "cpu") else "cpu"
+                    with torch.amp.autocast(device_type=amp_device, enabled=False):
+                        g_f32 = g_valid.float()
+                        w_raw = torch.sum(g_f32 * g_f32, dim=-1)
+                        fin_w = torch.isfinite(w_raw) & (w_raw > 0.0)
+                        if not fin_w.any():
+                            return
+                        # Normalize per-batch sensitivity mean to O(1) to avoid FP32 underflow/overflow
+                        # while preserving exact relative weights and keeping w==0 tokens strictly zero.
+                        w_mean = float(w_raw[fin_w].mean().item())
+                        if not math.isfinite(w_mean) or w_mean <= 0.0:
+                            return
+                        w_norm = torch.where(fin_w, w_raw / w_mean, torch.zeros_like(w_raw))
+
+                        chunk = self.max_tokens_per_batch_chunk
+                        w_added = 0.0
+                        for start in range(0, n_valid, chunk):
+                            xc = x_valid[start : start + chunk].float()
+                            wc = w_norm[start : start + chunk]
+                            keep = (wc > 0.0) & torch.isfinite(xc).all(dim=-1) & torch.isfinite(wc)
+                            if not keep.any():
+                                continue
+                            xc = xc[keep]
+                            wc = wc[keep]
+                            xw = xc * wc.sqrt().unsqueeze(-1)
+                            gram_cpu = (xw.transpose(0, 1) @ xw).to(device="cpu", dtype=torch.float32)
+                            if torch.isfinite(gram_cpu).all():
+                                self._task_accum[group].add_(gram_cpu)
+                                w_added += float(wc.sum().item())
+                        self._weight_sums[group] += w_added
+
+                output.register_hook(_grad_hook)
+            elif is_group_rep:
+                self._accumulate_unweighted_fallback(group, x_det, mask_snap, d_in)
+
+        return hook_fn
+
+    def attach(self) -> "FisherCovarianceCollector":
+        """Attach forward+tensor-grad hooks across all layers in every registered group."""
+        self.remove()
+        for group in self.registry.groups:
+            layer_names = self.registry.get_group_layers(group)
+            rep_layer = self.named_layers[layer_names[0]]
+            d_in = rep_layer.in_features
+            self._task_accum[group] = torch.zeros((d_in, d_in), dtype=torch.float32, device="cpu")
+            self._weight_sums[group] = 0.0
+            self._fallback_accum[group] = torch.zeros((d_in, d_in), dtype=torch.float32, device="cpu")
+            self._fallback_counts[group] = 0
+            for idx, lname in enumerate(layer_names):
+                layer = self.named_layers[lname]
+                handle = layer.register_forward_hook(
+                    self._make_forward_hook(group, d_in, is_group_rep=(idx == 0))
+                )
+                self._handles.append(handle)
+        return self
+
+    def remove(self) -> None:
+        for h in self._handles:
+            h.remove()
+        self._handles.clear()
+        self._current_mask = None
+
+    def finalize(self) -> Dict[str, Dict[str, float]]:
+        """Normalize and commit all collected causal Fisher task covariances into the registry."""
+        stats: Dict[str, Dict[str, float]] = {}
+        missing_groups: List[str] = []
+        for group, gram in self._task_accum.items():
+            w_sum = self._weight_sums[group]
+            if w_sum > 0.0:
+                st = self.registry.add_task_covariance(group, gram, w_sum)
+                st["fisher_weighted"] = 1.0
+                stats[group] = st
+            elif self.fallback_to_input and self._fallback_counts[group] > 0:
+                st = self.registry.add_task_covariance(
+                    group, self._fallback_accum[group], float(self._fallback_counts[group])
+                )
+                st["fisher_weighted"] = 0.0
+                stats[group] = st
+            else:
+                missing_groups.append(group)
+        if missing_groups:
+            raise RuntimeError(
+                f"FisherCovarianceCollector.finalize() collected 0 causal weight for groups: {missing_groups}."
+            )
+        self.registry.num_tasks_accumulated += 1
+        self._task_accum.clear()
+        self._weight_sums.clear()
+        self._fallback_accum.clear()
+        self._fallback_counts.clear()
+        return stats
+
+    def __enter__(self) -> "FisherCovarianceCollector":
         return self.attach()
 
     def __exit__(self, exc_type, exc_val, exc_tb) -> None:

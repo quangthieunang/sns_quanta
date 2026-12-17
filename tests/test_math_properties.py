@@ -32,6 +32,7 @@ if str(ROOT_DIR) not in sys.path:
 
 from src.core.covariance import (
     CovarianceCollector,
+    FisherCovarianceCollector,
     SharedCovarianceRegistry,
     build_llava_expanded_attention_mask,
 )
@@ -838,3 +839,167 @@ def test_block_aligned_alpha_min_layer_idx_and_vectorized_anchor_loss():
     for lyr in layer_list:
         for p in lyr.quanta_weights.values():
             assert p.grad is not None and torch.isfinite(p.grad).all() and p.grad.norm().item() > 0.0
+
+
+def test_fisher_covariance_zeros_discarded_tokens_and_hybrid_hard_core():
+    """Verify SNS-QuanTA++ Pillar 1:
+    1. FisherCovarianceCollector assigns EXACT 0.0 weight to discarded tokens (mimicking CLIP ViT
+       Block 11 where 196/197 spatial tokens are dropped and only token 0 [CLS] feeds the head).
+    2. Hybrid Hard-Core / Soft-Tail enforces >= hard_core_damping on the compact causal core,
+       respects max_hard_core_ratio cap, keeps non-causal tail open, and preserves W_p orthogonality."""
+    torch.manual_seed(17)
+    d = 64
+    base = nn.Linear(d, d, bias=False)
+    layer = SNSQuanTALinear.from_linear(
+        base,
+        per_dim_features=[4, 4, 2, 2],
+        alpha=0.5,
+        r_null=64,
+        damping_lambda=2.0,
+        init_mode="orthogonal",
+    )
+    head = nn.Linear(d, 5, bias=False)
+    for p in head.parameters():
+        p.requires_grad = False
+    layers = {"vision_model.encoder.layers.11.self_attn.out_proj": layer}
+
+    reg_fisher = SharedCovarianceRegistry(
+        trace_normalize=True,
+        projection_mode="soft",
+        time_scaling="sqrt",
+        hard_core_energy=0.90,
+        hard_core_damping=0.99,
+        max_hard_core_ratio=0.45,
+    )
+    reg_fisher.register_layers(layers)
+    reg_fisher.init_pretrained_subspaces(layers, energy_ratio_vision=0.50)
+
+    # Construct inputs where token 0 ([CLS]) lives strictly in a clean low-rank subspace
+    # while tokens 1..15 are 100x-amplitude orthogonal garbage (discarded before head).
+    B, L = 16, 16
+    basis, _ = torch.linalg.qr(torch.randn(d, 8))
+    cls_tok = torch.randn(B, 1, 4) @ basis[:, :4].T
+    garbage_tok = 100.0 * (torch.randn(B, L - 1, 4) @ basis[:, 4:].T)
+    x = torch.cat([cls_tok, garbage_tok], dim=1).detach().requires_grad_(True)
+    labels = torch.randint(0, 5, (B,))
+
+    with FisherCovarianceCollector(reg_fisher, layers) as collector:
+        y = layer(x)
+        # Only token 0 ([CLS]) passes to head — tokens 1..15 are literally discarded
+        logits = head(y[:, 0, :])
+        loss = F.cross_entropy(logits, labels, label_smoothing=0.1)
+        loss.backward()
+        stats = collector.finalize()
+
+    grp = reg_fisher.groups[0]
+    assert stats[grp]["fisher_weighted"] == 1.0
+    c_fish = reg_fisher.get_c_cum(grp)
+    # Energy of C_fisher in the garbage subspace (basis[:, 4:]) MUST be ~0 (exact zero weight on discarded tokens)
+    garbage_energy = float(torch.trace(basis[:, 4:].T @ c_fish @ basis[:, 4:]).item())
+    cls_energy = float(torch.trace(basis[:, :4].T @ c_fish @ basis[:, :4]).item())
+    assert cls_energy > 10.0
+    assert garbage_energy < 1e-4 * cls_energy
+
+    # Verify Hybrid Hard-Core / Soft-Tail projector diagnostics & safety cap
+    lname = list(layers.keys())[0]
+    U_uni, d_uni, d_tail, diag = reg_fisher.compute_layer_projector(
+        lname, grp, r_null=64, damping_lambda=2.0, task_idx=2
+    )
+    assert diag["active"] is True
+    assert diag["m_hard_core"] >= 1
+    d_res = reg_fisher._pretrained_q_perp[lname].shape[1]
+    assert diag["m_hard_core"] <= int(0.45 * d_res)
+    p = diag["p_pretrained"]
+    # Dominant causal core receives >= 0.99 damping, while non-causal tail stays wide open
+    assert float(d_uni[p].item()) >= 0.99 - 1e-6
+    assert float(d_uni[-1].item()) < 0.10
+    assert diag["energy_leakage_ratio"] < 0.05
+    # Exact W_p invariance still holds after random gate updates
+    layer.prepare_for_task(U_uni, d_uni, d_tail=d_tail)
+    with torch.no_grad():
+        for k in layer.quanta_weights:
+            layer.quanta_weights[k].add_(torch.randn_like(layer.quanta_weights[k]) * 0.05)
+    dw = layer.get_effective_delta_w()
+    w_p = reg_fisher._pretrained_w_p[lname]
+    assert (dw @ w_p).abs().max().item() < 1e-5
+
+
+def test_garrote_and_soft_svt_merge_denoising_and_global_depth_indexing():
+    """Verify Garrote & Soft-SVT merge denoising on rectangular MLP fc1 (64->256) preserve exact W_p
+    orthogonality, remove noise tails, and Garrote preserves signal singular values better than Soft-SVT;
+    also verify depth_global_indexing=True fixes blk_min=0 on partial deep subsets."""
+    torch.manual_seed(23)
+    d_in, d_out = 64, 256
+    base = nn.Linear(d_in, d_out, bias=True)
+    _, _, Vh = torch.linalg.svd(base.weight.detach(), full_matrices=True)
+    w_p = Vh[:24, :].T.contiguous()
+    d_wp = torch.ones(24, dtype=torch.float32)
+
+    # Create a controlled noisy update strictly in W_p^perp
+    q_perp = Vh[24:, :].T.contiguous()
+    U_rand, _ = torch.linalg.qr(torch.randn(d_out, 40))
+    V_rand, _ = torch.linalg.qr(torch.randn(40, 40))
+    sv = torch.cat([torch.linspace(5.0, 2.0, 6), torch.linspace(0.25, 0.02, 34)])
+    delta_raw = (U_rand * sv) @ (q_perp @ V_rand).T  # exact delta_raw @ w_p == 0
+
+    dw_garrote = SNSQuanTALinear._spectral_denoise_delta_w(delta_raw, energy_ratio=0.985, mode="garrote")
+    dw_soft = SNSQuanTALinear._spectral_denoise_delta_w(delta_raw, energy_ratio=0.985, mode="soft_svt")
+
+    # Both preserve exact W_p orthogonality
+    assert (dw_garrote @ w_p).abs().max().item() < 1e-5
+    assert (dw_soft @ w_p).abs().max().item() < 1e-5
+
+    sv_g = torch.linalg.svdvals(dw_garrote)
+    sv_s = torch.linalg.svdvals(dw_soft)
+    # Tail removed (effective rank sharply reduced from 40)
+    assert int((sv_g > 1e-5).sum().item()) <= 10
+    # Garrote preserves strong top signal singular value much closer to 5.0 than Soft-SVT
+    assert float(sv_g[0].item()) > float(sv_s[0].item())
+    assert float(sv_g[0].item()) > 4.95
+
+    # Verify rectangular fc1 layer merge end-to-end with Garrote denoising
+    fc1_layer = SNSQuanTALinear.from_linear(
+        base,
+        per_dim_features=[4, 4, 4, 4],
+        alpha=0.35,
+        init_mode="orthogonal",
+        merge_denoising_energy=0.90,
+        merge_denoising_mode="garrote",
+    )
+    fc1_layer.prepare_for_task(w_p, d_wp)
+    with torch.no_grad():
+        for k in fc1_layer.quanta_weights:
+            fc1_layer.quanta_weights[k].add_(torch.randn_like(fc1_layer.quanta_weights[k]) * 0.04)
+    dw_merged = fc1_layer.merge_after_task(w_p, d_wp)
+    assert dw_merged.shape == (d_out, d_in)
+    assert (dw_merged @ w_p).abs().max().item() < 1e-5
+
+    # Verify depth_global_indexing=True keeps true global depth for blocks 6..11 of a 12-block encoder
+    class _TwelveBlockMLP(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.encoder = nn.Module()
+            self.encoder.layers = nn.ModuleList()
+            for _ in range(12):
+                blk = nn.Module()
+                blk.mlp = nn.Module()
+                blk.mlp.fc1 = nn.Linear(32, 64)
+                self.encoder.layers.append(blk)
+
+    m12 = _TwelveBlockMLP()
+    inj = inject_adapters(
+        m12,
+        method="sns_quanta",
+        target_modules=["fc1"],
+        per_dim_features=[4, 4, 2, 2],
+        alpha=0.35,
+        alpha_schedule="shallow_to_deep",
+        alpha_min_ratio=0.2,
+        min_layer_idx=6,
+        depth_global_indexing=True,
+        init_mode="orthogonal",
+    )
+    assert len(inj) == 6
+    expected_b6 = 0.35 * (0.2 + 0.8 * (6.0 / 11.0))
+    assert m12.encoder.layers[6].mlp.fc1.alpha == pytest.approx(expected_b6, abs=1e-6)
+    assert m12.encoder.layers[11].mlp.fc1.alpha == pytest.approx(0.35, abs=1e-6)

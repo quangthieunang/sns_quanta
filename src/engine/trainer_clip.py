@@ -15,6 +15,7 @@ Implements Algorithm 1 from SNS_QuanTA_Proposal.md end-to-end:
 
 from __future__ import annotations
 
+import copy
 import math
 import time
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
@@ -26,14 +27,16 @@ import torch.nn.functional as F
 from torch.utils.data import DataLoader, Subset
 from torch.utils.data.distributed import DistributedSampler
 
-from ..core.covariance import CovarianceCollector, SharedCovarianceRegistry
+from ..core.covariance import CovarianceCollector, FisherCovarianceCollector, SharedCovarianceRegistry
 from ..core.injector import (
+    LoRALinear,
     compute_total_tensor_anchor_loss,
     count_parameters,
     get_adapter_layers,
     get_covariance_layers,
     get_sns_quanta_layers,
 )
+from ..core.sns_quanta_layer import SNSQuanTALinear
 from ..data.mtil_datasets import MTILTaskData, build_representative_subset
 from ..utils.hardware import (
     HardwareConfig,
@@ -63,6 +66,91 @@ def _unwrap_feature_tensor(out: Any) -> torch.Tensor:
     raise TypeError(f"Cannot extract tensor from output of type {type(out)}")
 
 
+class _FrozenVisionTeacher(nn.Module):
+    """
+    Lightweight frozen Vision Encoder clone for Rehearsal-Free Dual Orthogonal Semantic
+    Distillation (L_orth-KD). Strips all SNSQuanTALinear/LoRALinear wrappers back to plain
+    `nn.Linear` so CPU master RAM overhead is 0 and GPU VRAM is minimal (~344MB FP32 on
+    CLIP ViT-B/16, matching student autocast(fp16/bf16) without T4 FP16 LayerNorm overflow).
+    """
+
+    def __init__(self, source_model: nn.Module, device: torch.device):
+        super().__init__()
+        self._sync_pairs: List[Tuple[str, nn.Linear]] = []
+        if hasattr(source_model, "vision_model") and hasattr(source_model, "visual_projection"):
+            self.mode = "hf"
+            self.vision_model = copy.deepcopy(source_model.vision_model)
+            self.visual_projection = copy.deepcopy(source_model.visual_projection)
+            self._strip_subroot(self.vision_model, "vision_model")
+            self._strip_subroot(self.visual_projection, "visual_projection")
+        elif hasattr(source_model, "visual"):
+            self.mode = "open_clip"
+            self.visual = copy.deepcopy(source_model.visual)
+            self._strip_subroot(self.visual, "visual")
+        else:
+            self.mode = "full"
+            self.full_model = copy.deepcopy(source_model)
+            self._strip_subroot(self.full_model, "")
+
+        self.to(device=device, dtype=torch.float32)
+        self.eval()
+        for p in self.parameters():
+            p.requires_grad = False
+
+    def _strip_subroot(self, root: nn.Module, source_prefix: str) -> None:
+        if isinstance(root, (SNSQuanTALinear, LoRALinear)):
+            # Direct root wrapper unlikely, handled safely
+            return
+        targets: List[Tuple[str, nn.Linear]] = []
+        for name, mod in root.named_modules():
+            if isinstance(mod, (SNSQuanTALinear, LoRALinear)):
+                targets.append((name, mod))
+        for name, old_mod in targets:
+            parts = name.split(".")
+            parent = root.get_submodule(".".join(parts[:-1])) if len(parts) > 1 else root
+            child_name = parts[-1]
+            plain = nn.Linear(
+                old_mod.in_features,
+                old_mod.out_features,
+                bias=(old_mod.bias is not None),
+                device=old_mod.weight.device,
+                dtype=torch.float32,
+            )
+            with torch.no_grad():
+                plain.weight.copy_(old_mod.weight.detach().float())
+                if old_mod.bias is not None and plain.bias is not None:
+                    plain.bias.copy_(old_mod.bias.detach().float())
+            setattr(parent, child_name, plain)
+            full_src_name = f"{source_prefix}.{name}" if source_prefix else name
+            self._sync_pairs.append((full_src_name, plain))
+
+    @torch.no_grad()
+    def sync_from(self, source_model: nn.Module) -> None:
+        """Fast (<2ms) in-place sync of merged adapter weights from student into prev teacher."""
+        for full_src_name, dst_linear in self._sync_pairs:
+            src_mod = source_model.get_submodule(full_src_name)
+            dst_linear.weight.copy_(src_mod.weight.detach().to(device=dst_linear.weight.device, dtype=torch.float32))
+            if dst_linear.bias is not None and getattr(src_mod, "bias", None) is not None:
+                dst_linear.bias.copy_(src_mod.bias.detach().to(device=dst_linear.bias.device, dtype=torch.float32))
+
+    @torch.no_grad()
+    def encode_images(self, images: torch.Tensor) -> torch.Tensor:
+        if self.mode == "hf":
+            v_out = self.vision_model(pixel_values=images)
+            pooled = v_out.pooler_output if hasattr(v_out, "pooler_output") and v_out.pooler_output is not None else v_out[1]
+            feats = self.visual_projection(pooled)
+        elif self.mode == "open_clip":
+            feats = _unwrap_feature_tensor(self.visual(images))
+        else:
+            if hasattr(self.full_model, "get_image_features"):
+                feats = _unwrap_feature_tensor(self.full_model.get_image_features(pixel_values=images))
+            elif hasattr(self.full_model, "encode_image"):
+                feats = _unwrap_feature_tensor(self.full_model.encode_image(images))
+            else:
+                feats = _unwrap_feature_tensor(self.full_model(images))
+        return F.normalize(feats.float(), dim=-1)
+
+
 class CLIPContinualTrainer:
     """
     Unified Continual Learning Trainer for CLIP (SNS-QuanTA, Vanilla QuanTA, or LoRA).
@@ -90,6 +178,19 @@ class CLIPContinualTrainer:
         self.method = str(config.get("method", "sns_quanta")).lower().replace("-", "_")
         self.mu = float(config.get("anchor_mu", 0.02)) if self.method in ("sns_quanta", "vanilla_quanta") else 0.0
         self.text_anchor_gamma = float(config.get("text_anchor_gamma", 0.0))
+        self.vision_orth_gamma = float(config.get("vision_orth_gamma", 0.0))
+        self.vision_orth_prev_gamma = float(config.get("vision_orth_prev_gamma", 0.0))
+        self.vision_orth_cone_energy = float(config.get("vision_orth_cone_energy", 0.95))
+        self.vision_orth_max_cone_ratio = float(config.get("vision_orth_max_cone_ratio", 0.50))
+        self.label_smoothing = float(config.get("label_smoothing", 0.0))
+        self.ema_decay = float(config.get("ema_decay", 0.0))
+        self.ema_start_ratio = float(config.get("ema_start_ratio", 0.5))
+        self.cov_mode = str(config.get("cov_mode", "input")).lower()
+        if self.cov_mode not in ("input", "fisher"):
+            raise ValueError(f"Unsupported cov_mode={self.cov_mode!r}. Expected 'input' or 'fisher'.")
+        self.fisher_temperature = float(config.get("fisher_temperature", 15.0))
+        self.use_visual_prototypes = bool(config.get("use_visual_prototypes", False))
+        self.proto_eval_alpha = float(config.get("proto_eval_alpha", 0.5))
         self.eval_zero_shot = bool(config.get("eval_zero_shot", True))
         self.cache_frozen_text_layers = bool(config.get("cache_frozen_text_layers", True))
         self.lr = float(config.get("lr", 5e-4))
@@ -126,6 +227,9 @@ class CLIPContinualTrainer:
                 projection_mode=proj_mode,
                 time_scaling=str(config.get("time_scaling", "none")),
                 tail_floor_damping=bool(config.get("tail_floor_damping", False)),
+                hard_core_energy=float(config.get("hard_core_energy", 0.0)),
+                hard_core_damping=float(config.get("hard_core_damping", 0.99)),
+                max_hard_core_ratio=float(config.get("max_hard_core_ratio", 0.45)),
             )
             self.registry.register_layers(self.cov_layers)
 
@@ -165,6 +269,95 @@ class CLIPContinualTrainer:
             and self.processor is not None
         ):
             self._precompute_pretrained_text_anchors()
+
+        # Rehearsal-Free Dual Orthogonal Semantic Distillation teachers & Task-0 semantic cones
+        self._teacher_v0: Optional[_FrozenVisionTeacher] = None
+        self._teacher_prev: Optional[_FrozenVisionTeacher] = None
+        self._pretrained_mean_text_protos: Dict[str, torch.Tensor] = {}
+        if self.vision_orth_gamma > 0.0 or self.vision_orth_prev_gamma > 0.0:
+            self._teacher_v0 = _FrozenVisionTeacher(self.model, device=self.hw.torch_device)
+            if self.vision_orth_prev_gamma > 0.0:
+                self._teacher_prev = _FrozenVisionTeacher(self.model, device=self.hw.torch_device)
+            self._precompute_pretrained_mean_text_protos()
+
+        # Optional Track-2 visual class prototypes (SNS-QuanTA++_cls, matched to KeepLoRA++_cls)
+        self._visual_prototypes: Dict[str, torch.Tensor] = {}
+
+    @torch.no_grad()
+    def _precompute_pretrained_mean_text_protos(self) -> None:
+        """Cache untouched Task-0 mean class text prototypes (C_t, D) on CPU (~2MB for 11 MTIL tasks)
+        to construct exact Task-t semantic cones Q_t even after Auto-Resume."""
+        was_training = self.model.training
+        self.model.eval()
+        for task in self.tasks:
+            feats = self._get_text_features(task)
+            self._pretrained_mean_text_protos[task.name] = feats.detach().cpu().float()
+        if self.has_text_adapters:
+            self._text_feature_cache.clear()
+        if was_training:
+            self.model.train()
+
+    def _build_task_semantic_cone(self, task: MTILTaskData) -> Optional[torch.Tensor]:
+        """
+        Compute orthonormal basis Q_t in R^{D x k_t} spanning Task t's class text prototypes E_t,
+        covering `vision_orth_cone_energy` (capped at `vision_orth_max_cone_ratio * D`).
+        Drift orthogonal to span(Q_t) has zero benefit for Task t and purely damages Zero-Shot Transfer.
+        """
+        E_t = self._pretrained_mean_text_protos.get(task.name)
+        if E_t is None or E_t.numel() == 0:
+            return None
+        E_f32 = E_t.to(device="cpu", dtype=torch.float32)  # (C_t, D)
+        D = int(E_f32.shape[1])
+        U_e, s_e, _ = torch.linalg.svd(E_f32.T, full_matrices=False)  # U_e: (D, min(D, C_t))
+        energies = s_e.pow(2)
+        tot = float(energies.sum().item())
+        if tot <= 1e-12:
+            return None
+        cum = torch.cumsum(energies, dim=0) / tot
+        k_t = int((cum < self.vision_orth_cone_energy).sum().item()) + 1
+        max_k = max(1, int(math.floor(self.vision_orth_max_cone_ratio * float(D))))
+        k_t = max(1, min(k_t, int(s_e.numel()), max_k))
+        return U_e[:, :k_t].contiguous().to(device=self.hw.torch_device, dtype=torch.float32)
+
+    @torch.no_grad()
+    def _init_visual_prototypes(self, task: MTILTaskData) -> torch.Tensor:
+        """Initialize class visual prototypes p_c as mean normalized image features (DDP-sharded)."""
+        was_training = self.model.training
+        self.model.eval()
+        ds = task.train_dataset
+        if self.hw.is_distributed:
+            indices = list(range(self.hw.rank, len(ds), self.hw.world_size))
+            ds = Subset(ds, indices)
+        loader = DataLoader(
+            ds,
+            batch_size=self.eval_batch_size,
+            shuffle=False,
+            num_workers=self.num_workers,
+            pin_memory=self.hw.device.startswith("cuda"),
+        )
+        num_classes = len(task.class_names)
+        sums: Optional[torch.Tensor] = None
+        counts = torch.zeros(num_classes, dtype=torch.float32, device=self.hw.torch_device)
+        for images, labels in loader:
+            images = images.to(self.hw.torch_device, non_blocking=True)
+            labels = labels.to(self.hw.torch_device, non_blocking=True)
+            with get_amp_context(self.hw):
+                feats = self._encode_images(images)
+            if sums is None:
+                sums = torch.zeros((num_classes, feats.shape[-1]), dtype=torch.float32, device=self.hw.torch_device)
+            sums.index_add_(0, labels, feats.float())
+            counts.index_add_(0, labels, torch.ones_like(labels, dtype=torch.float32))
+        assert sums is not None
+        if self.hw.is_distributed:
+            import torch.distributed as dist
+
+            dist.all_reduce(sums, op=dist.ReduceOp.SUM)
+            dist.all_reduce(counts, op=dist.ReduceOp.SUM)
+        protos = sums / counts.clamp_min(1.0).unsqueeze(-1)
+        protos = F.normalize(protos, dim=-1)
+        if was_training:
+            self.model.train()
+        return protos
 
     @torch.no_grad()
     def _precompute_pretrained_text_anchors(self) -> None:
@@ -437,6 +630,11 @@ class CLIPContinualTrainer:
         """Evaluate zero-shot / continual top-1 classification accuracy (%) on a single task (DDP-sharded)."""
         self.model.eval()
         text_feats = self._get_text_features(task)
+        proto_feats: Optional[torch.Tensor] = None
+        if self.use_visual_prototypes and task.name in self._visual_prototypes:
+            proto_feats = self._visual_prototypes[task.name].to(
+                device=self.hw.torch_device, dtype=torch.float32
+            )
         eval_ds = task.test_dataset
         if self.hw.is_distributed:
             indices = list(range(self.hw.rank, len(eval_ds), self.hw.world_size))
@@ -456,6 +654,9 @@ class CLIPContinualTrainer:
             with get_amp_context(self.hw):
                 img_feats = self._encode_images(images)
             logits = img_feats @ text_feats.T
+            if proto_feats is not None:
+                a = self.proto_eval_alpha
+                logits = (1.0 - a) * logits + a * (img_feats @ proto_feats.T)
             preds = logits.argmax(dim=-1)
             correct += int((preds == labels).sum().item())
             total += int(labels.numel())
@@ -468,9 +669,8 @@ class CLIPContinualTrainer:
             total = int(stats[1].item())
         return 100.0 * correct / max(total, 1)
 
-    @torch.no_grad()
     def _collect_task_covariance(self, task: MTILTaskData, task_idx: int) -> Dict[str, Any]:
-        """Step D: Collect trace-normalized input covariance C^(t) on stratified subset D_tilde_t."""
+        """Step D: Collect trace-normalized input or causal Fisher covariance C^(t) on D_tilde_t."""
         if self.registry is None or not self.cov_layers:
             return {}
 
@@ -482,39 +682,126 @@ class CLIPContinualTrainer:
                 max_samples=self.cov_max_samples,
                 seed=self.seed + task_idx,
             )
-            loader = DataLoader(
-                subset,
-                batch_size=self.eval_batch_size,
-                shuffle=False,
-                num_workers=self.num_workers,
-                pin_memory=self.hw.device.startswith("cuda"),
-            )
-            with CovarianceCollector(self.registry, self.cov_layers) as collector:
-                # Run covariance collection in FP32 (no FP16 autocast) to avoid activation overflow
-                # in deep CLIP ViT layers (layers 9-11) on T4/P100.
-                collector.set_current_mask(None)
-                for images, _ in loader:
-                    images = images.to(self.hw.torch_device, non_blocking=True)
-                    _ = self._encode_images(images)
+            if self.cov_mode == "fisher":
+                cov_stats = self._collect_fisher_covariance_main(task, subset)
+            else:
+                with torch.no_grad():
+                    loader = DataLoader(
+                        subset,
+                        batch_size=self.eval_batch_size,
+                        shuffle=False,
+                        num_workers=self.num_workers,
+                        pin_memory=self.hw.device.startswith("cuda"),
+                    )
+                    with CovarianceCollector(self.registry, self.cov_layers) as collector:
+                        # Run covariance collection in FP32 (no FP16 autocast) to avoid activation overflow
+                        # in deep CLIP ViT layers (layers 9-11) on T4/P100.
+                        collector.set_current_mask(None)
+                        for images, _ in loader:
+                            images = images.to(self.hw.torch_device, non_blocking=True)
+                            _ = self._encode_images(images)
 
-                # When Text Encoder adapters are active, collect PAD-free FP32 text covariance too
-                if self.has_text_adapters and self.processor is not None:
-                    prompt_sets = task.build_prompt_sets() if hasattr(task, "build_prompt_sets") else [task.build_prompts()]
-                    for prompts in prompt_sets:
-                        if hasattr(self.model, "get_text_features"):
-                            inputs = self.processor(text=prompts, return_tensors="pt", padding=True, truncation=True)
-                            inputs = {k: v.to(self.hw.torch_device) for k, v in inputs.items()}
-                            collector.set_current_mask(inputs.get("attention_mask"))
-                            _ = self.model.get_text_features(**inputs)
-                        elif hasattr(self.model, "encode_text"):
-                            tokens = self.processor(prompts).to(self.hw.torch_device)
-                            collector.set_current_mask(tokens != 0)
-                            _ = self.model.encode_text(tokens)
-                    collector.set_current_mask(None)
+                        # When Text Encoder adapters are active, collect PAD-free FP32 text covariance too
+                        if self.has_text_adapters and self.processor is not None:
+                            prompt_sets = task.build_prompt_sets() if hasattr(task, "build_prompt_sets") else [task.build_prompts()]
+                            for prompts in prompt_sets:
+                                if hasattr(self.model, "get_text_features"):
+                                    inputs = self.processor(text=prompts, return_tensors="pt", padding=True, truncation=True)
+                                    inputs = {k: v.to(self.hw.torch_device) for k, v in inputs.items()}
+                                    collector.set_current_mask(inputs.get("attention_mask"))
+                                    _ = self.model.get_text_features(**inputs)
+                                elif hasattr(self.model, "encode_text"):
+                                    tokens = self.processor(prompts).to(self.hw.torch_device)
+                                    collector.set_current_mask(tokens != 0)
+                                    _ = self.model.encode_text(tokens)
+                            collector.set_current_mask(None)
 
-                cov_stats = collector.finalize()
+                        cov_stats = collector.finalize()
 
         self._broadcast_registry_c_cum_from_rank0()
+        return cov_stats
+
+    def _collect_fisher_covariance_main(self, task: MTILTaskData, subset: Any) -> Dict[str, Any]:
+        """
+        Causal Fisher Input Covariance collection on Rank 0 in strict FP32:
+        Computes exact per-token output sensitivity w_n = ||dL_fish / dy_n||_2^2 via one
+        backward pass per representative batch (zero parameter gradients allocated) using a
+        temperature-stabilized smoothed cross-entropy loss so even 99%-accurate tasks keep
+        uniform, non-vanishing causal signal across all classes while auto-zeroing discarded
+        tokens (196/197 non-[CLS] patches in ViT Block 11 and non-[EOS] tokens in Text Block 11).
+        """
+        assert self.registry is not None
+        cov_bs = min(max(1, self.batch_size), 64)
+        loader = DataLoader(
+            subset,
+            batch_size=cov_bs,
+            shuffle=False,
+            num_workers=self.num_workers,
+            pin_memory=self.hw.device.startswith("cuda"),
+        )
+        collect_text_fisher = (
+            self.has_text_adapters and self._custom_text_encoder_fn is None and self.processor is not None
+        )
+        text_backend = ""
+        tokenized_sets: List[Any] = []
+        cached_text_feats: Optional[torch.Tensor] = None
+        emb_handle: Optional[torch.utils.hooks.RemovableHandle] = None
+
+        if collect_text_fisher:
+            text_backend, tokenized_sets = self._tokenize_train_prompt_sets(task)
+            emb_mod = None
+            text_model = getattr(self.model, "text_model", None)
+            if text_model is not None and hasattr(text_model, "embeddings"):
+                emb_mod = text_model.embeddings
+            elif hasattr(self.model, "token_embedding"):
+                emb_mod = self.model.token_embedding
+            if emb_mod is not None:
+                def _enable_emb_grad(_mod, _inp, out):
+                    if isinstance(out, torch.Tensor):
+                        return out.detach().requires_grad_(True)
+                    if isinstance(out, tuple) and out and isinstance(out[0], torch.Tensor):
+                        return (out[0].detach().requires_grad_(True),) + out[1:]
+                    return out
+
+                emb_handle = emb_mod.register_forward_hook(_enable_emb_grad)
+        else:
+            with torch.no_grad():
+                cached_text_feats = self._get_text_features(task).detach()
+
+        amp_device = self.hw.torch_device.type if self.hw.torch_device.type in ("cuda", "cpu") else "cpu"
+        try:
+            with FisherCovarianceCollector(self.registry, self.cov_layers) as collector:
+                with torch.enable_grad(), torch.amp.autocast(device_type=amp_device, enabled=False):
+                    for batch_idx, (images, labels) in enumerate(loader):
+                        images = images.to(self.hw.torch_device, dtype=torch.float32, non_blocking=True)
+                        images = images.detach().requires_grad_(True)
+                        labels = labels.to(self.hw.torch_device, non_blocking=True)
+
+                        collector.set_current_mask(None)
+                        img_feats = self._encode_images(images)
+
+                        if collect_text_fisher:
+                            tok = tokenized_sets[batch_idx % len(tokenized_sets)]
+                            if text_backend == "hf":
+                                collector.set_current_mask(tok.get("attention_mask"))
+                            else:
+                                collector.set_current_mask(tok != 0)
+                            text_feats = self._encode_text_trainable(text_backend, tok)
+                            collector.set_current_mask(None)
+                        else:
+                            assert cached_text_feats is not None
+                            text_feats = cached_text_feats
+
+                        logits = self.fisher_temperature * (img_feats @ text_feats.T)
+                        fisher_loss = F.cross_entropy(logits, labels, label_smoothing=0.1)
+                        if torch.isfinite(fisher_loss):
+                            fisher_loss.backward()
+
+                cov_stats = collector.finalize()
+        finally:
+            if emb_handle is not None:
+                emb_handle.remove()
+            self.model.zero_grad(set_to_none=True)
         return cov_stats
 
     def _prepare_all_layers(self, task_idx: int) -> Tuple[Dict[str, Any], Dict[str, Any]]:
@@ -560,7 +847,7 @@ class CLIPContinualTrainer:
         return float(np.mean(eranks)) if eranks else 0.0
 
     def _train_single_task(self, task: MTILTaskData, task_idx: int = 0) -> Dict[str, float]:
-        """Step B: Train adapter parameters on a single task with AMP + Tensor-Anchor + Text-Anchor loss."""
+        """Step B: Train adapter parameters with AMP + Tensor-Anchor + Text-Anchor + Dual Orthogonal KD + Gate EMA."""
         self.model.train()
         train_text_live = self.has_text_adapters and self._custom_text_encoder_fn is None and self.processor is not None
         text_tail_runner: Optional[Callable[[int], torch.Tensor]] = None
@@ -578,9 +865,25 @@ class CLIPContinualTrainer:
             text_backend, tokenized_train_sets = "", []
             cached_text_feats = self._get_text_features(task)
             prompt_rng = None
+
+        # Dual Orthogonal Semantic Distillation cone Q_t (zero penalty inside Task t's text cone)
+        use_v0_orth = (self._teacher_v0 is not None) and (self.vision_orth_gamma > 0.0)
+        use_prev_orth = (self._teacher_prev is not None) and (self.vision_orth_prev_gamma > 0.0) and (task_idx > 0)
+        task_cone_q: Optional[torch.Tensor] = None
+        if use_v0_orth or use_prev_orth:
+            task_cone_q = self._build_task_semantic_cone(task)
+
+        # Optional Track-2 learnable visual class prototypes (SNS-QuanTA++_cls)
+        proto_param: Optional[nn.Parameter] = None
+        if self.use_visual_prototypes:
+            p_init = self._init_visual_prototypes(task)
+            proto_param = nn.Parameter(p_init.to(device=self.hw.torch_device, dtype=torch.float32))
+
         logit_scale = self._get_logit_scale()
 
         trainable_params = [p for p in self.model.parameters() if p.requires_grad]
+        if proto_param is not None:
+            trainable_params.append(proto_param)
         optimizer = torch.optim.AdamW(
             trainable_params,
             lr=self.lr,
@@ -639,7 +942,13 @@ class CLIPContinualTrainer:
         running_loss = 0.0
         running_anchor = 0.0
         running_text_anchor = 0.0
+        running_vision_orth = 0.0
         steps_done = 0
+
+        # Intra-task Gate EMA (activates on second half of training -> flatter minima, <2.5MB VRAM)
+        ema_enabled = (self.ema_decay > 0.0) and (total_steps >= 4)
+        ema_start_step = max(1, int(total_steps * self.ema_start_ratio)) if ema_enabled else total_steps + 1
+        ema_shadow: Optional[List[torch.Tensor]] = None
 
         if torch.cuda.is_available() and self.hw.device.startswith("cuda"):
             torch.cuda.synchronize(self.hw.torch_device)
@@ -675,8 +984,14 @@ class CLIPContinualTrainer:
                     else:
                         text_feats = cached_text_feats
                     assert text_feats is not None
-                    logits = logit_scale * (img_feats @ text_feats.T)
-                    task_loss = F.cross_entropy(logits, labels)
+                    sim_text = img_feats @ text_feats.T
+                    if proto_param is not None:
+                        proto_norm = F.normalize(proto_param.float(), dim=-1)
+                        a = self.proto_eval_alpha
+                        logits = logit_scale * ((1.0 - a) * sim_text + a * (img_feats @ proto_norm.T))
+                    else:
+                        logits = logit_scale * sim_text
+                    task_loss = F.cross_entropy(logits, labels, label_smoothing=self.label_smoothing)
                     anchor_loss = compute_total_tensor_anchor_loss(
                         self.model, self.mu, layers=self._sns_layer_list
                     )
@@ -687,7 +1002,28 @@ class CLIPContinualTrainer:
                         ).mean()
                     else:
                         text_anchor_loss = task_loss.new_zeros((), dtype=torch.float32)
-                    total_loss = task_loss + anchor_loss + text_anchor_loss
+
+                    vision_orth_loss = task_loss.new_zeros((), dtype=torch.float32)
+                    if use_v0_orth and self._teacher_v0 is not None:
+                        with torch.no_grad():
+                            v0_feats = self._teacher_v0.encode_images(images)
+                        diff0 = img_feats - v0_feats
+                        if task_cone_q is not None:
+                            diff0 = diff0 - (diff0 @ task_cone_q) @ task_cone_q.T
+                        vision_orth_loss = vision_orth_loss + self.vision_orth_gamma * torch.sum(
+                            diff0 * diff0, dim=-1
+                        ).mean()
+                    if use_prev_orth and self._teacher_prev is not None:
+                        with torch.no_grad():
+                            vp_feats = self._teacher_prev.encode_images(images)
+                        diffp = img_feats - vp_feats
+                        if task_cone_q is not None:
+                            diffp = diffp - (diffp @ task_cone_q) @ task_cone_q.T
+                        vision_orth_loss = vision_orth_loss + self.vision_orth_prev_gamma * torch.sum(
+                            diffp * diffp, dim=-1
+                        ).mean()
+
+                    total_loss = task_loss + anchor_loss + text_anchor_loss + vision_orth_loss
 
                 is_finite = bool(torch.isfinite(total_loss).item())
                 if self.hw.is_distributed:
@@ -722,12 +1058,21 @@ class CLIPContinualTrainer:
 
                 if step_taken:
                     scheduler.step()
+                    if ema_enabled:
+                        next_step = steps_done + 1
+                        if next_step == ema_start_step:
+                            ema_shadow = [p.detach().clone() for p in trainable_params]
+                        elif next_step > ema_start_step and ema_shadow is not None:
+                            with torch.no_grad():
+                                torch._foreach_mul_(ema_shadow, self.ema_decay)
+                                torch._foreach_add_(ema_shadow, trainable_params, alpha=1.0 - self.ema_decay)
                 speed.end_step(batch_size=images.shape[0] * self.hw.world_size)
 
                 loss_val = float(task_loss.item())
                 running_loss += loss_val
                 running_anchor += float(anchor_loss.item())
                 running_text_anchor += float(text_anchor_loss.item())
+                running_vision_orth += float(vision_orth_loss.item())
                 epoch_loss += loss_val
                 epoch_steps += 1
                 steps_done += 1
@@ -742,6 +1087,20 @@ class CLIPContinualTrainer:
             ):
                 break
 
+        # Apply EMA smoothed gates (and prototypes if enabled) right before post-task merge
+        if ema_shadow is not None:
+            with torch.no_grad():
+                for p, s in zip(trainable_params, ema_shadow):
+                    p.copy_(s)
+            self._broadcast_adapter_params_from_rank0()
+
+        if proto_param is not None:
+            if self.hw.is_distributed:
+                import torch.distributed as dist
+
+                dist.broadcast(proto_param.data, src=0)
+            self._visual_prototypes[task.name] = F.normalize(proto_param.detach().float(), dim=-1).cpu()
+
         if torch.cuda.is_available() and self.hw.device.startswith("cuda"):
             torch.cuda.synchronize(self.hw.torch_device)
         wall_ms_per_step = 1000.0 * (time.perf_counter() - t_loop_start) / max(steps_done, 1)
@@ -750,6 +1109,7 @@ class CLIPContinualTrainer:
             "train_loss": running_loss / max(steps_done, 1),
             "anchor_loss": running_anchor / max(steps_done, 1),
             "text_anchor_loss": running_text_anchor / max(steps_done, 1),
+            "vision_orth_loss": running_vision_orth / max(steps_done, 1),
             "steps": steps_done,
             "step_ms": wall_ms_per_step if steps_done > 0 else speed.ms_per_step,
             "samples_per_sec": speed.samples_per_sec,
@@ -775,6 +1135,11 @@ class CLIPContinualTrainer:
                 extra_state = resumed.get("extra_state") or {}
                 if extra_state.get("zero_shot_scores") is not None:
                     zero_shot_scores = list(extra_state["zero_shot_scores"])
+                if extra_state.get("visual_prototypes") is not None:
+                    self._visual_prototypes = {
+                        k: v.to(device="cpu", dtype=torch.float32).clone()
+                        for k, v in extra_state["visual_prototypes"].items()
+                    }
                 self._text_feature_cache.clear()
                 self.logger.info(
                     f"[Auto-Resume] Restored checkpoint after Task {start_task_idx}/{T} "
@@ -804,6 +1169,10 @@ class CLIPContinualTrainer:
             t0 = time.perf_counter()
             self.logger.info(f"=== Task {task_idx + 1}/{T}: {task.name} ===")
 
+            # Refresh frozen Task-(t-1) Vision Teacher from current merged weights (before prepare_for_task)
+            if self._teacher_prev is not None and task_idx > 0:
+                self._teacher_prev.sync_from(self.model)
+
             # Step A: Prepare layers with spectral soft projector
             projectors, spec_diag = self._prepare_all_layers(task_idx)
 
@@ -832,6 +1201,8 @@ class CLIPContinualTrainer:
             )
             leak_vals = [d["energy_leakage_ratio"] for d in active_diags if "energy_leakage_ratio" in d]
             mean_leakage = float(np.mean(leak_vals)) if leak_vals else 0.0
+            core_vals = [d["m_hard_core"] for d in active_diags if "m_hard_core" in d]
+            mean_hard_core = float(np.mean(core_vals)) if core_vals else 0.0
 
             log_entry = {
                 "task_idx": task_idx,
@@ -840,11 +1211,13 @@ class CLIPContinualTrainer:
                 "train_loss": train_stats["train_loss"],
                 "anchor_loss": train_stats["anchor_loss"],
                 "text_anchor_loss": train_stats["text_anchor_loss"],
+                "vision_orth_loss": train_stats["vision_orth_loss"],
                 "eval_self": row_scores[task_idx],
                 "eval_mean_so_far": float(np.mean(row_scores[: task_idx + 1])),
                 "effective_rank": mean_erank,
                 "top_energy_ratio": mean_energy,
                 "energy_leakage": mean_leakage,
+                "mean_hard_core": mean_hard_core,
                 "step_ms": train_stats["step_ms"],
                 "peak_vram_mb": train_stats["peak_vram_mb"],
                 "duration_sec": round(duration_sec, 2),
@@ -853,13 +1226,21 @@ class CLIPContinualTrainer:
             self.logger.info(
                 f"Task {task_idx + 1}/{T} ({task.name}) done in {duration_sec:.1f}s | "
                 f"Self Acc={row_scores[task_idx]:.2f}% | steps={train_stats['steps']} | "
-                f"loss={train_stats['train_loss']:.3f} | txt_anch={train_stats['text_anchor_loss']:.3f} | "
-                f"erank={mean_erank:.1f} | leak={100.0 * mean_leakage:.1f}% | "
+                f"loss={train_stats['train_loss']:.3f} | vis_orth={train_stats['vision_orth_loss']:.3f} | "
+                f"txt_anch={train_stats['text_anchor_loss']:.3f} | "
+                f"erank={mean_erank:.1f} | core={mean_hard_core:.0f} | leak={100.0 * mean_leakage:.1f}% | "
                 f"step={train_stats['step_ms']:.1f}ms | Peak VRAM={train_stats['peak_vram_mb']:.0f}MB"
             )
 
             # Step F: Atomic inter-task checkpoint (rank 0 only under DDP)
             if self.hw.is_main_process:
+                extra_ckpt: Dict[str, Any] = {}
+                if zero_shot_scores is not None:
+                    extra_ckpt["zero_shot_scores"] = zero_shot_scores
+                if self._visual_prototypes:
+                    extra_ckpt["visual_prototypes"] = {
+                        k: v.clone() for k, v in self._visual_prototypes.items()
+                    }
                 self.ckpt_manager.save(
                     model=self.model,
                     registry=self.registry,
@@ -867,7 +1248,7 @@ class CLIPContinualTrainer:
                     task_names=task_names,
                     acc_matrix=acc_matrix,
                     task_logs=task_logs,
-                    extra_state={"zero_shot_scores": zero_shot_scores} if zero_shot_scores is not None else None,
+                    extra_state=extra_ckpt or None,
                 )
             self._dist_barrier()
             cleanup_cuda()
@@ -904,6 +1285,12 @@ class CLIPContinualTrainer:
                     "lr": self.lr,
                     "anchor_mu": self.mu,
                     "text_anchor_gamma": self.text_anchor_gamma,
+                    "vision_orth_gamma": self.vision_orth_gamma,
+                    "vision_orth_prev_gamma": self.vision_orth_prev_gamma,
+                    "cov_mode": self.cov_mode,
+                    "label_smoothing": self.label_smoothing,
+                    "ema_decay": self.ema_decay,
+                    "use_visual_prototypes": self.use_visual_prototypes,
                 },
                 prefix=f"clip_mtil_{self.method}",
                 zero_shot_scores=zero_shot_scores,

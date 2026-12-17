@@ -15,6 +15,7 @@ from pathlib import Path
 import pytest
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
 if str(ROOT_DIR) not in sys.path:
@@ -740,17 +741,27 @@ def test_multi_template_text_training_and_group1_config_fixes(tmp_path: Path):
     trainer.run(auto_resume=False)
     assert len(seen_template_ids) >= 3, f"Expected multi-template sampling during training, saw only {seen_template_ids}"
 
-    # 2. Verify P0 + full-10-epoch config & full SUN397 mirror settings
+    # 2. Verify SNS-QuanTA++ Option 2B full-10-epoch config & full SUN397 mirror settings
     with open(ROOT_DIR / "configs/clip_mtil.yaml", "r", encoding="utf-8") as f:
         cfg = yaml.safe_load(f)
     assert cfg["model"]["text_target_modules"] == ["q_proj", "k_proj", "v_proj", "out_proj"]
-    assert int(cfg["model"]["text_min_layer_idx"]) == 6
+    assert cfg["model"]["text_min_layer_idx"] is None  # Option 2B: full 12-block Text
+    assert cfg["model"]["adapt_vision_mlp"] is True
+    assert cfg["model"]["vision_mlp_target_modules"] == ["fc1"]
+    assert int(cfg["model"]["vision_mlp_min_layer_idx"]) == 6
     assert int(cfg["adapter"]["r_null"]) == 768
     assert int(cfg["adapter"]["text_r_null"]) == 512
     assert cfg["adapter"]["time_scaling"] == "sqrt"
-    assert 0.65 <= float(cfg["adapter"]["pretrained_energy_text"]) <= 0.85
-    assert float(cfg["adapter"]["text_anchor_gamma"]) > 0.0
-    assert float(cfg["adapter"]["merge_denoising_energy"]) == 1.0
+    assert float(cfg["adapter"]["hard_core_energy"]) >= 0.85
+    assert float(cfg["adapter"]["vision_orth_gamma"]) > 0.0
+    assert float(cfg["adapter"]["vision_orth_prev_gamma"]) > 0.0
+    assert float(cfg["adapter"]["pretrained_energy_vision"]) == pytest.approx(0.85)
+    assert float(cfg["adapter"]["pretrained_energy_text"]) == pytest.approx(0.20)
+    assert 0.85 <= float(cfg["adapter"]["merge_denoising_energy"]) < 1.0
+    assert cfg["adapter"]["merge_denoising_mode"] == "garrote"
+    assert cfg["training"]["cov_mode"] == "fisher"
+    assert float(cfg["training"]["label_smoothing"]) == pytest.approx(0.1)
+    assert float(cfg["training"]["ema_decay"]) > 0.9
     assert int(cfg["training"]["epochs_per_task"]) == 10
     assert cfg["training"]["max_steps_per_task"] is None
     assert cfg["training"]["early_stop_loss"] is None
@@ -925,3 +936,218 @@ def test_mtil_class_name_normalization_sun397_eurosat():
     assert clean_mtil_class_name("SUN397", "/z/zoo") == "zoo"
     assert clean_mtil_class_name("EuroSAT", "HerbaceousVegetation") == "brushland or shrubland"
     assert clean_mtil_class_name("EuroSAT", "SeaLake") == "lake or sea"
+
+
+def test_sns_quanta_pp_e2e_fisher_orth_kd_ema_garrote_and_cls_resume(tmp_path: Path):
+    """End-to-end verification of all SNS-QuanTA++ upgrades on a dual-encoder CLIP stub:
+    1. Vision Attn + Vision MLP fc1 + Full Text Attn (Option 2B) injection & zero-shock init.
+    2. Causal Fisher Covariance (`cov_mode='fisher'`) + Hybrid Hard-Core/Soft-Tail projector.
+    3. Dual Orthogonal Semantic Distillation (`L_orth-KD`) with exact 0 gradient inside cone Q_t.
+    4. Intra-task Gate EMA + Non-Negative Garrote Merge Denoising + Label Smoothing.
+    5. Optional Track-2 Visual Prototypes (`use_visual_prototypes=True`) persisted across Auto-Resume."""
+
+    class _MiniTextBlk(nn.Module):
+        def __init__(self, dim: int):
+            super().__init__()
+            self.self_attn = nn.Module()
+            self.self_attn.q_proj = nn.Linear(dim, dim)
+            self.self_attn.k_proj = nn.Linear(dim, dim)
+            self.self_attn.v_proj = nn.Linear(dim, dim)
+            self.self_attn.out_proj = nn.Linear(dim, dim)
+
+        def forward(self, h: torch.Tensor):
+            return h + self.self_attn.out_proj(
+                0.25 * (self.self_attn.q_proj(h) + self.self_attn.k_proj(h) + self.self_attn.v_proj(h))
+            )
+
+    class _MiniVisionBlk(nn.Module):
+        def __init__(self, dim: int, mlp_dim: int):
+            super().__init__()
+            self.self_attn = nn.Module()
+            self.self_attn.q_proj = nn.Linear(dim, dim)
+            self.self_attn.k_proj = nn.Linear(dim, dim)
+            self.self_attn.v_proj = nn.Linear(dim, dim)
+            self.self_attn.out_proj = nn.Linear(dim, dim)
+            self.mlp = nn.Module()
+            self.mlp.fc1 = nn.Linear(dim, mlp_dim)
+            self.mlp.fc2 = nn.Linear(mlp_dim, dim)
+
+        def forward(self, h: torch.Tensor):
+            h = h + self.self_attn.out_proj(
+                0.25 * (self.self_attn.q_proj(h) + self.self_attn.k_proj(h) + self.self_attn.v_proj(h))
+            )
+            return h + self.mlp.fc2(F.gelu(self.mlp.fc1(h)))
+
+    class _MiniVisionTower(nn.Module):
+        def __init__(self, vis_dim: int, mlp_dim: int):
+            super().__init__()
+            self.patch = nn.Conv2d(3, vis_dim, kernel_size=16, stride=16)
+            self.encoder = nn.Module()
+            self.encoder.layers = nn.ModuleList([_MiniVisionBlk(vis_dim, mlp_dim) for _ in range(2)])
+
+        def forward(self, pixel_values: torch.Tensor):
+            x = self.patch(pixel_values).flatten(2).transpose(1, 2)
+            for blk in self.encoder.layers:
+                x = blk(x)
+            return type("VOut", (), {"pooler_output": x[:, 0, :]})()
+
+    class _MiniCLIPPP(nn.Module):
+        def __init__(self, vis_dim: int = 32, mlp_dim: int = 64, txt_dim: int = 32):
+            super().__init__()
+            self.vision_model = _MiniVisionTower(vis_dim, mlp_dim)
+            self.visual_projection = nn.Linear(vis_dim, vis_dim, bias=False)
+
+            self.text_model = nn.Module()
+            self.text_model.embeddings = nn.Embedding(64, txt_dim)
+            self.text_model.encoder = nn.Module()
+            self.text_model.encoder.layers = nn.ModuleList([_MiniTextBlk(txt_dim) for _ in range(2)])
+            self.text_projection = nn.Linear(txt_dim, vis_dim, bias=False)
+            self.logit_scale = nn.Parameter(torch.tensor(2.3))
+
+        def get_image_features(self, pixel_values: torch.Tensor) -> torch.Tensor:
+            return self.visual_projection(self.vision_model(pixel_values=pixel_values).pooler_output)
+
+        def get_text_features(self, input_ids: torch.Tensor, attention_mask: torch.Tensor) -> torch.Tensor:
+            h = self.text_model.embeddings(input_ids)
+            for blk in self.text_model.encoder.layers:
+                h = blk(h)
+            pooled = h[torch.arange(h.shape[0], device=h.device), input_ids.argmax(dim=-1)]
+            return self.text_projection(pooled)
+
+    hw = detect_hardware("fp32")
+    tasks = _make_two_clip_tasks(seed=7)
+    processor = _MockCLIPProcessor()
+    run_dir = tmp_path / "pp_e2e"
+
+    def _build():
+        m = _MiniCLIPPP().to(hw.torch_device)
+        inject_adapters(
+            m,
+            method="sns_quanta",
+            target_modules=["q_proj", "k_proj", "v_proj", "out_proj"],
+            prefix_filter="vision_model",
+            per_dim_features=[4, 2, 2, 2],
+            alpha=0.55,
+            alpha_schedule="shallow_to_deep",
+            alpha_min_ratio=0.2,
+            r_null=32,
+            damping_lambda=2.0,
+            init_mode="orthogonal",
+            merge_denoising_energy=0.92,
+            merge_denoising_mode="garrote",
+            freeze_base=True,
+            depth_global_indexing=True,
+        )
+        inject_adapters(
+            m,
+            method="sns_quanta",
+            target_modules=["fc1"],
+            prefix_filter="vision_model",
+            per_dim_features=[4, 4, 2, 2],
+            alpha=0.35,
+            alpha_schedule="shallow_to_deep",
+            alpha_min_ratio=0.2,
+            r_null=32,
+            damping_lambda=2.0,
+            init_mode="orthogonal",
+            merge_denoising_energy=0.92,
+            merge_denoising_mode="garrote",
+            freeze_base=False,
+            min_layer_idx=1,
+            depth_global_indexing=True,
+        )
+        inject_adapters(
+            m,
+            method="sns_quanta",
+            target_modules=["q_proj", "k_proj", "v_proj", "out_proj"],
+            prefix_filter="text_model",
+            per_dim_features=[4, 2, 2, 2],
+            alpha=0.22,
+            alpha_schedule="shallow_to_deep",
+            alpha_min_ratio=0.2,
+            r_null=32,
+            damping_lambda=2.0,
+            init_mode="orthogonal",
+            merge_denoising_energy=0.92,
+            merge_denoising_mode="garrote",
+            freeze_base=False,
+            depth_global_indexing=True,
+        )
+        return m
+
+    cfg = {
+        "method": "sns_quanta",
+        "anchor_mu": 0.02,
+        "text_anchor_gamma": 0.05,
+        "vision_orth_gamma": 2.0,
+        "vision_orth_prev_gamma": 1.0,
+        "vision_orth_cone_energy": 0.95,
+        "vision_orth_max_cone_ratio": 0.50,
+        "label_smoothing": 0.1,
+        "ema_decay": 0.99,
+        "ema_start_ratio": 0.5,
+        "cov_mode": "fisher",
+        "fisher_temperature": 15.0,
+        "hard_core_energy": 0.90,
+        "hard_core_damping": 0.99,
+        "max_hard_core_ratio": 0.45,
+        "use_visual_prototypes": True,
+        "proto_eval_alpha": 0.5,
+        "eval_zero_shot": True,
+        "epochs_per_task": 2,
+        "batch_size": 16,
+        "eval_batch_size": 16,
+        "num_workers": 0,
+        "lr": 1e-3,
+        "pretrained_energy_vision": 0.85,
+        "pretrained_energy_text": 0.20,
+        "time_scaling": "sqrt",
+        "seed": 7,
+        "eigh_device": "cpu",
+    }
+
+    seed_everything(7)
+    model = _build()
+    trainer = CLIPContinualTrainer(
+        model=model,
+        tasks=tasks,
+        hw=hw,
+        config=cfg,
+        logger=ExperimentLogger(str(run_dir), experiment_name="pp_e2e"),
+        processor=processor,
+    )
+    # 8 Vision Attn + 1 Vision MLP fc1 + 8 Text Attn = 17 adapters
+    assert len(trainer.adapter_layers) == 17
+    assert trainer._teacher_v0 is not None and trainer._teacher_prev is not None
+
+    # Verify orthogonal cone gradient property: L_orth-KD has EXACT 0 gradient inside span(Q_t)
+    Q_t = trainer._build_task_semantic_cone(tasks[0])
+    assert Q_t is not None and Q_t.shape[0] == 32
+    v_test = F.normalize(torch.randn(8, 32), dim=-1).requires_grad_(True)
+    v_ref = F.normalize(torch.randn(8, 32), dim=-1)
+    diff = v_test - v_ref
+    diff_orth = diff - (diff @ Q_t) @ Q_t.T
+    torch.sum(diff_orth * diff_orth, dim=-1).mean().backward()
+    assert (v_test.grad @ Q_t).abs().max().item() < 1e-5
+
+    out = trainer.run(auto_resume=False)
+    assert all(entry["vision_orth_loss"] > 0.0 for entry in out["task_logs"])
+    assert out["task_logs"][1]["mean_hard_core"] >= 1.0
+    expected_names = {t.name for t in tasks}
+    assert set(trainer._visual_prototypes.keys()) == expected_names
+
+    # Auto-resume restores visual_prototypes and registry hard_core settings cleanly
+    seed_everything(7)
+    model2 = _build()
+    trainer2 = CLIPContinualTrainer(
+        model=model2,
+        tasks=tasks,
+        hw=hw,
+        config=cfg,
+        logger=ExperimentLogger(str(run_dir), experiment_name="pp_e2e_resume"),
+        processor=processor,
+    )
+    out2 = trainer2.run(auto_resume=True)
+    assert out2["zero_shot_scores"] == out["zero_shot_scores"]
+    assert set(trainer2._visual_prototypes.keys()) == expected_names
+    assert trainer2.registry.hard_core_energy == pytest.approx(0.90)

@@ -470,6 +470,7 @@ def inject_adapters(
     quanta_dropout: float = 0.0,
     init_mode: str = "kaiming",
     merge_denoising_energy: float = 1.0,
+    merge_denoising_mode: str = "hard",
     lora_r: int = 8,
     lora_alpha: float = 16.0,
     lora_dropout: float = 0.0,
@@ -483,6 +484,7 @@ def inject_adapters(
     min_layer_idx: Optional[int] = None,
     max_layer_idx: Optional[int] = None,
     proj_alpha_scale: Optional[Dict[str, float]] = None,
+    depth_global_indexing: bool = False,
 ) -> Dict[str, Union[SNSQuanTALinear, LoRALinear]]:
     """
     Freeze all base weights and inject SNS-QuanTA, Vanilla QuanTA, or LoRA into target layers.
@@ -549,10 +551,13 @@ def inject_adapters(
 
     # Block-aligned depth indexing (matches KeepLoRA++ Eq. 9: q/k/v/out inside the same
     # Transformer block receive the exact same depth-scaled alpha_l).
+    # When `depth_global_indexing=True` with partial `min_layer_idx > 0` (e.g. deep blocks 6..11),
+    # anchor `blk_min = 0` so deep blocks keep their true global depth ratio (6/11..11/11) instead
+    # of being compressed down to `alpha_min_ratio`.
     parsed_blocks = [extract_block_index(n) for n in matched_names]
     use_block_depth = all(b is not None for b in parsed_blocks)
     if use_block_depth:
-        blk_min = min(b for b in parsed_blocks if b is not None)
+        blk_min = 0 if depth_global_indexing else min(b for b in parsed_blocks if b is not None)
         blk_max = max(b for b in parsed_blocks if b is not None)
         depth_total = (blk_max - blk_min) + 1
     else:
@@ -598,6 +603,7 @@ def inject_adapters(
                 use_opt_einsum=use_opt_einsum,
                 init_mode=init_mode,
                 merge_denoising_energy=merge_denoising_energy,
+                merge_denoising_mode=merge_denoising_mode,
             )
         else:
             lora_mode = {

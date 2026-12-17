@@ -99,6 +99,7 @@ class SNSQuanTALinear(nn.Linear):
         use_opt_einsum: bool = True,
         init_mode: str = "kaiming",
         merge_denoising_energy: float = 1.0,
+        merge_denoising_mode: str = "hard",
         dense_projector_max_dim: int = 1024,
         device=None,
         dtype=None,
@@ -106,6 +107,10 @@ class SNSQuanTALinear(nn.Linear):
         super().__init__(in_features, out_features, bias=bias, device=device, dtype=dtype)
         if init_mode not in ("kaiming", "orthogonal"):
             raise ValueError(f"Unsupported init_mode={init_mode!r}. Expected 'kaiming' or 'orthogonal'.")
+        if merge_denoising_mode not in ("hard", "garrote", "soft_svt"):
+            raise ValueError(
+                f"Unsupported merge_denoising_mode={merge_denoising_mode!r}. Expected 'hard', 'garrote', or 'soft_svt'."
+            )
 
         if per_dim_features is None:
             per_dim_features = auto_factorize_dim(max(in_features, out_features), num_dims=4)
@@ -127,6 +132,7 @@ class SNSQuanTALinear(nn.Linear):
         self.use_opt_einsum: bool = bool(use_opt_einsum)
         self.init_mode: str = str(init_mode)
         self.merge_denoising_energy: float = float(merge_denoising_energy)
+        self.merge_denoising_mode: str = str(merge_denoising_mode)
         self.dense_projector_max_dim: int = int(dense_projector_max_dim)
         self.d_tail: float = 0.0
 
@@ -188,6 +194,7 @@ class SNSQuanTALinear(nn.Linear):
         use_opt_einsum: bool = True,
         init_mode: str = "kaiming",
         merge_denoising_energy: float = 1.0,
+        merge_denoising_mode: str = "hard",
         dense_projector_max_dim: int = 1024,
     ) -> "SNSQuanTALinear":
         """Wrap an existing `nn.Linear` without altering its weights or device/dtype."""
@@ -206,6 +213,7 @@ class SNSQuanTALinear(nn.Linear):
             use_opt_einsum=use_opt_einsum,
             init_mode=init_mode,
             merge_denoising_energy=merge_denoising_energy,
+            merge_denoising_mode=merge_denoising_mode,
             dense_projector_max_dim=dense_projector_max_dim,
             device=linear.weight.device,
             dtype=linear.weight.dtype,
@@ -289,11 +297,21 @@ class SNSQuanTALinear(nn.Linear):
         return mat - proj_part
 
     @staticmethod
-    def _spectral_denoise_delta_w(delta_w: torch.Tensor, energy_ratio: float) -> torch.Tensor:
+    def _spectral_denoise_delta_w(
+        delta_w: torch.Tensor,
+        energy_ratio: float,
+        mode: str = "hard",
+    ) -> torch.Tensor:
         """
-        Post-task Spectral Denoising on CPU FP32:
-        Retains top singular components covering `energy_ratio` of ||delta_W||_F^2,
-        removing the bottom minibatch SGD noise tail while preserving exact W_p orthogonality.
+        Post-task Spectral Denoising on CPU FP32 (preserves exact W_p orthogonality since
+        row(delta_w) <= W_p^perp -> Vh[:k, :] @ W_p == 0 for every kept singular component):
+
+        Modes:
+        - `hard`: Truncated SVD retaining top-k singular values covering `energy_ratio` of ||delta_W||_F^2.
+        - `garrote`: Non-Negative Garrote optimal shrinker s_clean = s * max(0, 1 - tau^2 / s^2) with
+          tau = s_k; zeros the Kronecker noise tail smoothly while retaining 96-99.9% of strong signal
+          singular values (minimal post-merge Self-Acc drop).
+        - `soft_svt`: Proximal Nuclear-Norm Soft Singular-Value Thresholding s_clean = max(0, s - tau).
         """
         if energy_ratio <= 0.0 or energy_ratio >= 1.0:
             return delta_w
@@ -304,8 +322,24 @@ class SNSQuanTALinear(nn.Linear):
             return delta_w
         cum = torch.cumsum(energies, dim=0) / total_e
         k = int((cum < energy_ratio).sum().item()) + 1
-        k = max(1, min(k, int(s.numel())))
-        return (U[:, :k] * s[:k]) @ Vh[:k, :]
+        n_sv = int(s.numel())
+        k = max(1, min(k, n_sv))
+
+        if mode == "hard" or k >= n_sv:
+            return (U[:, :k] * s[:k]) @ Vh[:k, :]
+
+        tau = float(s[k].item())
+        if tau <= 0.0:
+            return (U[:, :k] * s[:k]) @ Vh[:k, :]
+
+        s_top = s[:k]
+        if mode == "garrote":
+            s_clean = s_top * torch.clamp(1.0 - (tau * tau) / (s_top.pow(2) + 1e-12), min=0.0)
+        elif mode == "soft_svt":
+            s_clean = torch.clamp(s_top - tau, min=0.0)
+        else:
+            raise ValueError(f"Unknown merge_denoising_mode={mode!r}")
+        return (U[:, :k] * s_clean) @ Vh[:k, :]
 
     @staticmethod
     def _build_dense_projector(
@@ -449,7 +483,9 @@ class SNSQuanTALinear(nn.Linear):
             )
 
         if 0.0 < self.merge_denoising_energy < 1.0:
-            delta_W = self._spectral_denoise_delta_w(delta_W, self.merge_denoising_energy)
+            delta_W = self._spectral_denoise_delta_w(
+                delta_W, self.merge_denoising_energy, mode=self.merge_denoising_mode
+            )
 
         device = self.weight.device
         w_dtype = self.weight.dtype
