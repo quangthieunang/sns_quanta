@@ -48,28 +48,33 @@ adapter:
   depth_global_indexing: true  # Anchors blk_min=0 so partial deep subsets (e.g. layers 6..11) keep true global depth
   proj_alpha_scale: null       # Clean uniform q/k/v/out block scaling (V11 protected by Fisher + orth-KD + mu=0.015)
 
-  # Pillar 1: Full-Spectrum Dual-Subspace + Compact Hybrid Hard-Core / Soft-Tail Fisher Spectral Gate
+  # Pillar 1: Full-Spectrum Dual-Subspace + Compact Hybrid Hard-Core / Spectrum-Adaptive Soft-Tail
   r_null: 768                  # Full-Spectrum Dual-Subspace on Vision Attn (1-GEMM via P_proj)
   vision_mlp_r_null: 768       # Full-Spectrum Dual-Subspace on Vision MLP fc1 (d_in=768 -> 1-GEMM via P_proj)
   text_r_null: 512             # Full-Spectrum Dual-Subspace on Text Attn (1-GEMM via P_proj)
-  damping_lambda: 1.2          # Balanced Soft-Tail Tikhonov lambda paired with compact Fisher core
-  hard_core_energy: 0.65       # Locks compact top-65% causal Fisher core (prevents locking 95-129 dims too early)
-  hard_core_damping: 0.95      # Strong protection on compact Fisher core (<0.25% squared leakage) without freezing late tasks
-  max_hard_core_ratio: 0.25    # Hard safety cap: guarantees >= 75% of W_p^perp stays wide open for late-task plasticity
+  damping_lambda: 1.2          # Base Soft-Tail Tikhonov lambda paired with compact core & adaptive floor
+  hard_core_energy: 0.65       # Locks compact top-65% sensitivity-weighted core (subject to max_hard_core_ratio cap)
+  hard_core_damping: 0.95      # Strong protection on compact core (<0.25% squared leakage) without freezing late tasks
+  max_hard_core_ratio: 0.25    # Hard safety cap: never exceeds 25% of W_p^perp
+  adaptive_damping: true       # Guarantees >= open_ratio of W_p^perp maintains pass-through gain >= open_gain_threshold
+  open_ratio: 0.75             # Provable quantitative openness guarantee: >= 75% residual dims stay open
+  open_gain_threshold: 0.50    # Minimum guaranteed pass-through gain a_i = 1 - d_i >= 0.50 on open dims
   tail_floor_damping: false
   pretrained_energy_vision: 0.85  # Exact SVD W_p hard-invariance on Vision Attn & MLP (matches KeepLoRA++ eps_w=0.85)
   pretrained_energy_text: 0.20    # Exact SVD W_p hard-invariance on Full-12 Text (matches KeepLoRA++ eps_w=0.20)
-  projection_mode: soft        # soft (with Hybrid Hard-Core) | hard | none
+  projection_mode: soft        # soft (with Hybrid Hard-Core + Adaptive Damping) | hard | none
   trace_normalize: true        # Scale-invariant trace normalization
-  time_scaling: sqrt           # lambda_eff = sqrt(t-1) * lambda
+  time_scaling: sqrt           # Base floor lambda_base = sqrt(t-1) * lambda (lifted by adaptive quantile floor if needed)
 
-  # Pillar 2: Dual Geometric Anchoring & Rehearsal-Free Centered Orthogonal Semantic Distillation
+  # Pillar 2: Dual Geometric Anchoring, Historical Text Anchoring & Centered Orthogonal Semantic Distillation
   anchor_mu: 0.015             # Sweet-spot Tensor-Anchor regularization (preserves plasticity while bounding ||T-S||^2)
-  text_anchor_gamma: 0.05      # Gentle Text prototype stabilizer (prevents drift without freezing Text)
+  text_anchor_gamma: 0.05      # Gentle Task-0 Text prototype stabilizer for current task
+  historical_text_anchor_gamma: 0.20  # Anchors previously seen classes' text prototypes to their post-task embeddings
+  historical_text_max_classes: 64     # Sampled past-class cap per step (<1.5ms overhead, 0 images stored)
   vision_orth_gamma: 0.5       # Calibrated Task-0 orthogonal visual anchor (avoids CLIP Modality Gap over-pull)
   vision_orth_prev_gamma: 0.25 # Calibrated Task-(t-1) orthogonal visual anchor for t >= 2
-  vision_orth_cone_energy: 0.99    # Centered SVD retaining 99% pure inter-class discriminative variance + mean
-  vision_orth_max_cone_ratio: 0.65 # Keeps 100% of fine-grained class directions free while anchoring >=35% even on SUN397
+  vision_orth_cone_energy: 0.99    # Centered SVD retaining up to 99% pure inter-class variance + mean
+  vision_orth_max_cone_ratio: 0.65 # Keeps fine-grained class directions free while anchoring >=35% even on SUN397
 
   # Pillar 4: Exact Lossless FP32 Merge (QuanTA delta_W is genuinely flat high-rank erank~380-410;
   # Garrote/Soft-SVT denoising remains supported as ablation via merge_denoising_energy < 1.0)
@@ -82,7 +87,7 @@ adapter:
 
   quanta_dropout: 0.0
   pretrained_prior_beta: 0.0   # Superseded by exact Dual-Subspace W_p
-  share_qkv_covariance: true   # Shares C_cum across q_proj/k_proj/v_proj (cuts covariance RAM 3x)
+  share_qkv_covariance: false  # Exact per-layer Q/K/V GSW covariance (+78MB CPU RAM, 0 extra GPU VRAM or eigh)
   fp32_master: true            # Exact CPU FP32 master weights (zero BF16/FP16 drift)
   materialize_threshold: 512   # Exact M >= d_in crossover for fused weight-space projection
   dense_projector_max_dim: 1024  # Precomputes symmetric P_proj (d_in x d_in) -> 1-GEMM Full-Spectrum projection

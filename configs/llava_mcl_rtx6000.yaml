@@ -22,16 +22,28 @@ model:
 adapter:
   method: sns_quanta           # sns_quanta | vanilla_quanta | lora
   per_dim_features: [16, 8, 8, 4]  # d = 4096 -> 43,008 params/layer (2.75M across 64 layers; 0.041%)
+  init_mode: orthogonal        # Orthogonal Quantum Gates (||S||_2 = 1.0, initial isometry)
   alpha: 1.0
   alpha_schedule: uniform
+  alpha_min_ratio: 0.2
+  depth_global_indexing: true
   r_null: 512                  # Null-space spectral rank (ablation: 128, 256, 512, 1024)
-  damping_lambda: 1.5          # Spectral damping lambda (range 1.0 - 2.0)
+  damping_lambda: 1.5          # Base spectral damping lambda (range 1.0 - 2.0)
+  hard_core_energy: 0.65       # Compact Hybrid Hard-Core / Soft-Tail parity with CLIP SNS-QuanTA++
+  hard_core_damping: 0.95      # <0.25% squared leakage on dominant core directions
+  max_hard_core_ratio: 0.25    # Safety cap <= 25% of space
+  adaptive_damping: true       # Guarantees >= open_ratio dims keep pass-through gain >= open_gain_threshold
+  open_ratio: 0.75
+  open_gain_threshold: 0.50
+  pretrained_energy: 0.0       # Optional W_p SVD (ablation: 0.20 on 96GB GPU)
   anchor_mu: 5.0e-4            # Tensor-Anchor mu (range 1e-4 - 1e-3)
+  merge_denoising_energy: 1.0
+  merge_denoising_mode: garrote
   quanta_dropout: 0.0
   projection_mode: soft        # soft | hard | none
   trace_normalize: true
   time_scaling: none
-  share_qkv_covariance: true   # Cuts CPU C_cum RAM from 4 GiB -> 2 GiB and GPU U_r from 268 MB -> 134 MB
+  share_qkv_covariance: false  # Per-layer Q/V GSW covariance on RTX PRO 6000 (4 GiB CPU RAM, exact Q vs V sensitivity)
   fp32_master: true            # CPU FP32 master weights (0 drift across tasks)
   materialize_threshold: 256   # Always use differentiable Tensor Core GEMM on RTX PRO 6000
   use_opt_einsum: true
@@ -108,6 +120,9 @@ training:
   num_workers: 4
   lr: 1.0e-4
   weight_decay: 0.0            # MUST be 0.0 for QuanTA
+  ema_decay: 0.99              # Step-Adaptive Gate EMA parity with CLIP SNS-QuanTA++
+  ema_start_ratio: 0.7
+  cov_mode: fisher             # fisher (GSW answer-token sensitivity weighted) | causal_mask | input
   warmup_ratio: 0.03
   max_grad_norm: 1.0
   cov_max_samples: 512

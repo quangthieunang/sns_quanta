@@ -755,6 +755,11 @@ def test_multi_template_text_training_and_group1_config_fixes(tmp_path: Path):
     assert float(cfg["adapter"]["hard_core_energy"]) == pytest.approx(0.65)
     assert float(cfg["adapter"]["hard_core_damping"]) == pytest.approx(0.95)
     assert float(cfg["adapter"]["max_hard_core_ratio"]) == pytest.approx(0.25)
+    assert cfg["adapter"]["adaptive_damping"] is True
+    assert float(cfg["adapter"]["open_ratio"]) == pytest.approx(0.75)
+    assert float(cfg["adapter"]["open_gain_threshold"]) == pytest.approx(0.50)
+    assert cfg["adapter"]["share_qkv_covariance"] is False
+    assert float(cfg["adapter"]["historical_text_anchor_gamma"]) == pytest.approx(0.20)
     assert float(cfg["adapter"]["vision_orth_gamma"]) == pytest.approx(0.5)
     assert float(cfg["adapter"]["vision_orth_prev_gamma"]) == pytest.approx(0.25)
     assert float(cfg["adapter"]["vision_orth_cone_energy"]) == pytest.approx(0.99)
@@ -897,9 +902,12 @@ def test_p0_zero_shot_eval_text_anchor_and_frozen_text_layer_cache_e2e(tmp_path:
         logger=ExperimentLogger(str(run_dir), experiment_name="p0_e2e"),
         processor=processor,
     )
-    assert len(trainer._pretrained_text_anchors) == 2
+    # Strictly-online Task-0 text teacher: ZERO future tasks precomputed at Step 0
+    assert trainer._teacher_t0 is not None
+    assert len(trainer._pretrained_text_anchors) == 0
 
     out = trainer.run(auto_resume=False)
+    assert len(trainer._pretrained_text_anchors) == 2
     # 1. Frozen shallow text layers 0 & 1 must NEVER be executed during training steps!
     assert model.text_model.encoder.layers[0].train_calls == 0
     assert model.text_model.encoder.layers[1].train_calls == 0
@@ -1221,3 +1229,249 @@ def test_centered_semantic_cone_and_step_adaptive_ema(tmp_path: Path):
         assert d < 0.99
         assert (d ** ema_steps) < 0.01, f"Stale initial weight too large ({d**ema_steps:.4f}) for {ema_steps} steps"
     assert CLIPContinualTrainer._compute_adaptive_ema_decay(0.99, 2346) == pytest.approx(0.99)
+
+
+def test_centered_cone_dependent_mean_online_teacher_and_historical_text_anchor_e2e(tmp_path: Path):
+    """Verify SNS-QuanTA++ v2.2 CLIP fixes:
+    1. Centered cone handles linearly dependent mean mu_t in span(U_c) WITHOUT dropping independent columns.
+    2. Strictly online Task-0 text teacher does not peek at future task labels before their turn.
+    3. Historical seen-class text prototype anchoring activates for t >= 2 and persists across Auto-Resume.
+    4. `cov_mode='causal_mask'` ablation baseline runs cleanly end-to-end."""
+    torch.manual_seed(13)
+    D, K_disc = 32, 6
+    Q_true, _ = torch.linalg.qr(torch.randn(D, K_disc))
+    # Construct E_dep where mean mu_t lies STRICTLY inside span(Q_true[:, :2]) (linearly dependent!)
+    mu_in_span = F.normalize(Q_true[:, 0] + Q_true[:, 1], dim=0)
+    # Build centered variations spanning ALL K_disc directions including Q_true[:, 2:]
+    deltas = torch.cat([Q_true.T, -Q_true.T], dim=0) * 0.25  # (12, D), zero-mean, spans all 6 cols!
+    E_dep = mu_in_span.unsqueeze(0) + deltas
+
+    hw = detect_hardware("fp32")
+    model_cone = SyntheticDualEncoder(hidden_dim=D, num_layers=1, image_size=16).to(hw.torch_device)
+    inject_adapters(model_cone, method="sns_quanta", target_modules=["q_proj"], prefix_filter="vision_model", per_dim_features=[4, 2, 2, 2], r_null=16)
+    task_dep = MTILTaskData(
+        name="DepMean",
+        train_dataset=SyntheticMTILDataset(num_samples=8, num_classes=12, image_size=16, seed=0),
+        test_dataset=SyntheticMTILDataset(num_samples=8, num_classes=12, image_size=16, seed=1),
+        class_names=[f"c{i}" for i in range(12)],
+        templates=["{}"],
+    )
+    tr_cone = CLIPContinualTrainer(
+        model=model_cone,
+        tasks=[task_dep],
+        hw=hw,
+        config={
+            "method": "sns_quanta",
+            "vision_orth_gamma": 0.5,
+            "vision_orth_cone_energy": 0.99,
+            "vision_orth_max_cone_ratio": 0.65,
+            "seed": 0,
+        },
+        logger=ExperimentLogger(str(tmp_path / "dep_cone"), experiment_name="dep_cone"),
+        text_encoder_fn=lambda _t, dev: E_dep.to(dev),
+    )
+    # Must NOT have peeked at task_dep during __init__
+    assert len(tr_cone._pretrained_mean_text_protos) == 0
+    Q_t = tr_cone._build_task_semantic_cone(task_dep)
+    assert Q_t is not None
+    # Exact rank is K_disc (no extra zero column, and NONE of Q_true[:, 2:] dropped!)
+    assert Q_t.shape == (D, K_disc)
+    assert (Q_t.T @ Q_t - torch.eye(K_disc)).abs().max().item() < 1e-5
+    assert (E_dep - (E_dep @ Q_t) @ Q_t.T).norm(dim=-1).max().item() < 1e-4
+
+    # 2-task CLIP E2E with historical text anchoring + adaptive damping + causal_mask + Auto-Resume
+    tasks = _make_two_clip_tasks(seed=19)
+    processor = _MockCLIPProcessor()
+    run_dir = tmp_path / "v22_hist_txt"
+
+    def _build_dual():
+        m = _SyntheticDualVisionTextCLIP(vis_dim=32, txt_dim=32).to(hw.torch_device)
+        inject_adapters(
+            m,
+            method="sns_quanta",
+            target_modules=["q_proj", "k_proj", "v_proj", "out_proj"],
+            prefix_filter="vision_model",
+            per_dim_features=[4, 2, 2, 2],
+            alpha=0.5,
+            r_null=32,
+            damping_lambda=1.2,
+            init_mode="orthogonal",
+            share_qkv_covariance=False,
+            freeze_base=True,
+        )
+        inject_adapters(
+            m,
+            method="sns_quanta",
+            target_modules=["q_proj", "v_proj"],
+            prefix_filter="text_model",
+            per_dim_features=[4, 2, 2, 2],
+            alpha=0.25,
+            r_null=32,
+            damping_lambda=1.2,
+            init_mode="orthogonal",
+            share_qkv_covariance=False,
+            freeze_base=False,
+        )
+        return m
+
+    cfg = {
+        "method": "sns_quanta",
+        "anchor_mu": 0.015,
+        "text_anchor_gamma": 0.05,
+        "historical_text_anchor_gamma": 0.25,
+        "historical_text_max_classes": 2,
+        "vision_orth_gamma": 0.5,
+        "vision_orth_prev_gamma": 0.25,
+        "cov_mode": "causal_mask",
+        "hard_core_energy": 0.65,
+        "hard_core_damping": 0.95,
+        "max_hard_core_ratio": 0.25,
+        "adaptive_damping": True,
+        "open_ratio": 0.75,
+        "open_gain_threshold": 0.50,
+        "pretrained_energy_vision": 0.50,
+        "pretrained_energy_text": 0.20,
+        "time_scaling": "sqrt",
+        "epochs_per_task": 2,
+        "batch_size": 16,
+        "eval_batch_size": 16,
+        "num_workers": 0,
+        "lr": 1e-3,
+        "seed": 19,
+        "eigh_device": "cpu",
+    }
+    seed_everything(19)
+    m1 = _build_dual()
+    tr1 = CLIPContinualTrainer(
+        model=m1,
+        tasks=tasks,
+        hw=hw,
+        config=cfg,
+        logger=ExperimentLogger(str(run_dir), experiment_name="v22_hist"),
+        processor=processor,
+    )
+    # Zero future peeking before run()
+    assert len(tr1._pretrained_text_anchors) == 0
+    assert len(tr1._pretrained_mean_text_protos) == 0
+    assert len(tr1._seen_text_anchors) == 0
+    # Per-layer Q/K/V covariance groups (no sharing)
+    assert len(tr1.registry.groups) == len(tr1.cov_layers)
+
+    out = tr1.run(auto_resume=False)
+    # Task 1 has no historical tasks -> hist_text_anchor_loss == 0; Task 2 anchors Task 1 -> > 0!
+    assert out["task_logs"][0]["hist_text_anchor_loss"] == pytest.approx(0.0, abs=1e-7)
+    assert out["task_logs"][1]["hist_text_anchor_loss"] > 0.0
+    assert out["task_logs"][1]["mean_open_fraction"] >= 0.70
+    assert set(tr1._seen_text_anchors.keys()) == {t.name for t in tasks}
+
+    # Auto-resume restores seen_text_anchors & adaptive_damping cleanly
+    m2 = _build_dual()
+    tr2 = CLIPContinualTrainer(
+        model=m2,
+        tasks=tasks,
+        hw=hw,
+        config=cfg,
+        logger=ExperimentLogger(str(run_dir), experiment_name="v22_hist_resume"),
+        processor=processor,
+    )
+    out2 = tr2.run(auto_resume=True)
+    assert out2["acc_matrix"] == out["acc_matrix"]
+    assert set(tr2._seen_text_anchors.keys()) == {t.name for t in tasks}
+    assert tr2.registry.adaptive_damping is True
+
+
+def test_llava_sns_quanta_pp_v22_parity_e2e(tmp_path: Path):
+    """Verify LLaVA SNS-QuanTA++ v2.2 parity: orthogonal gates, adaptive damping + hard-core,
+    W_p pretrained subspace, answer-loss GSW/Fisher covariance, Step-Adaptive Gate EMA, and Auto-Resume."""
+    hw = detect_hardware("fp32")
+    tasks = [
+        MLLMTaskSpec(
+            name=f"MLLM_V22_{i + 1}",
+            train_dataset=SyntheticMLLMDataset(num_samples=24, vocab_size=64, seq_len=12, visual_tokens=4, seed=42, task_id=i),
+            eval_dataset=SyntheticMLLMDataset(num_samples=12, vocab_size=64, seq_len=12, visual_tokens=4, seed=99, task_id=i),
+            metric_type="accuracy",
+        )
+        for i in range(2)
+    ]
+    run_dir = tmp_path / "llava_v22_parity"
+    cfg = {
+        "method": "sns_quanta",
+        "anchor_mu": 5e-4,
+        "lr": 1e-3,
+        "weight_decay": 0.0,
+        "ema_decay": 0.99,
+        "ema_start_ratio": 0.5,
+        "cov_mode": "fisher",
+        "hard_core_energy": 0.65,
+        "hard_core_damping": 0.95,
+        "max_hard_core_ratio": 0.25,
+        "adaptive_damping": True,
+        "open_ratio": 0.75,
+        "open_gain_threshold": 0.50,
+        "pretrained_energy": 0.20,
+        "epochs_per_task": 2,
+        "micro_batch_size": 4,
+        "grad_accum_steps": 1,
+        "eval_batch_size": 4,
+        "num_workers": 0,
+        "cov_max_samples": 16,
+        "eval_mode": "teacher_forcing",
+        "eigh_device": "cpu",
+        "seed": 42,
+    }
+
+    def _build_llava():
+        m = SyntheticLLaVAModel(vocab_size=64, hidden_dim=64, visual_tokens=4, num_layers=2)
+        inject_adapters(
+            m,
+            method="sns_quanta",
+            target_modules=["q_proj", "v_proj"],
+            prefix_filter="language_model",
+            per_dim_features=[4, 4, 2, 2],
+            alpha=1.0,
+            alpha_schedule="shallow_to_deep",
+            alpha_min_ratio=0.2,
+            depth_global_indexing=True,
+            init_mode="orthogonal",
+            r_null=64,
+            damping_lambda=1.5,
+            share_qkv_covariance=False,
+        )
+        return m
+
+    seed_everything(42)
+    model = _build_llava()
+    trainer = LLaVAContinualTrainer(
+        model=model,
+        tasks=tasks,
+        hw=hw,
+        config=cfg,
+        logger=ExperimentLogger(str(run_dir), experiment_name="llava_v22"),
+        train_collator=_synthetic_collate,
+        eval_collator=_synthetic_collate,
+    )
+    assert trainer.registry is not None
+    assert trainer.registry.has_pretrained_subspaces is True
+    assert trainer.registry.adaptive_damping is True
+    assert len(trainer.registry.groups) == 4  # Separate Q and V across 2 blocks
+
+    out = trainer.run(auto_resume=False)
+    assert len(out["task_logs"]) == 2
+    assert out["task_logs"][1]["mean_hard_core"] >= 1.0
+    assert out["task_logs"][1]["mean_open_fraction"] >= 0.70
+
+    # Auto-resume restores full v2.2 state cleanly
+    model2 = _build_llava()
+    trainer2 = LLaVAContinualTrainer(
+        model=model2,
+        tasks=tasks,
+        hw=hw,
+        config=cfg,
+        logger=ExperimentLogger(str(run_dir), experiment_name="llava_v22_resume"),
+        train_collator=_synthetic_collate,
+        eval_collator=_synthetic_collate,
+    )
+    out2 = trainer2.run(auto_resume=True)
+    assert out2["acc_matrix"] == out["acc_matrix"]
+    assert trainer2.registry.adaptive_damping is True
+    assert trainer2.registry.has_pretrained_subspaces is True

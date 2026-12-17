@@ -79,7 +79,8 @@ def build_llava_expanded_attention_mask(
 class SharedCovarianceRegistry:
     """
     Stores FP32 cumulative input covariance matrices `C_cum` on CPU RAM, indexed by
-    `shared_input_group` (e.g. `vision_block_0_qkv` shared across q_proj/k_proj/v_proj).
+    `shared_input_group` (per-layer for exact GSW Q/K/V covariance on CLIP, or shared
+    across `q_proj/k_proj/v_proj` when memory conservation is prioritized on large MLLMs).
     """
 
     def __init__(
@@ -92,6 +93,9 @@ class SharedCovarianceRegistry:
         hard_core_energy: float = 0.0,
         hard_core_damping: float = 0.99,
         max_hard_core_ratio: float = 0.45,
+        adaptive_damping: bool = False,
+        open_ratio: float = 0.75,
+        open_gain_threshold: float = 0.5,
     ):
         if projection_mode not in ("soft", "hard", "none"):
             raise ValueError(f"Unsupported projection_mode={projection_mode!r}")
@@ -103,6 +107,10 @@ class SharedCovarianceRegistry:
             raise ValueError(f"hard_core_damping must be in [0, 1], got {hard_core_damping!r}")
         if not (0.0 < float(max_hard_core_ratio) <= 1.0):
             raise ValueError(f"max_hard_core_ratio must be in (0, 1], got {max_hard_core_ratio!r}")
+        if not (0.0 < float(open_ratio) < 1.0):
+            raise ValueError(f"open_ratio must be in (0, 1), got {open_ratio!r}")
+        if not (0.0 < float(open_gain_threshold) < 1.0):
+            raise ValueError(f"open_gain_threshold must be in (0, 1), got {open_gain_threshold!r}")
 
         self.eps: float = float(eps)
         self.trace_normalize: bool = bool(trace_normalize)
@@ -112,6 +120,9 @@ class SharedCovarianceRegistry:
         self.hard_core_energy: float = float(hard_core_energy)
         self.hard_core_damping: float = float(hard_core_damping)
         self.max_hard_core_ratio: float = float(max_hard_core_ratio)
+        self.adaptive_damping: bool = bool(adaptive_damping)
+        self.open_ratio: float = float(open_ratio)
+        self.open_gain_threshold: float = float(open_gain_threshold)
 
         self._group_dims: Dict[str, int] = {}
         self._c_cum: Dict[str, torch.Tensor] = {}
@@ -281,18 +292,60 @@ class SharedCovarianceRegistry:
             "num_tokens": float(num_tokens),
         }
 
+    def _compute_adaptive_lambda(
+        self,
+        base_lambda_eff: float,
+        sigma_desc: torch.Tensor,
+        total_energy: float,
+        d_space: int,
+    ) -> Tuple[float, float, int]:
+        """
+        Spectrum-Adaptive Openness-Guaranteed Spectral Damping (SNS-QuanTA++ v2.2):
+        Guarantees quantitatively that at least `k_open = floor(open_ratio * d_space)`
+        directions in the target space maintain pass-through gain
+            a_i = 1 - d_i = lambda_eff / (sigma_i + lambda_eff) >= open_gain_threshold,
+        preventing late-task plasticity collapse even under flat covariance spectra.
+
+        Returns:
+            (lambda_eff, lambda_open, max_core_open_cap)
+        """
+        k_open = int(math.floor(self.open_ratio * float(d_space)))
+        if (not self.adaptive_damping) or self.projection_mode != "soft" or k_open <= 0 or d_space <= 0:
+            return base_lambda_eff, 0.0, d_space
+
+        # 0-indexed quantile boundary: indices [q_idx, d_space - 1] have length exactly k_open
+        q_idx = d_space - k_open
+        r = int(sigma_desc.numel())
+        if q_idx < r:
+            sigma_q = float(sigma_desc[q_idx].item())
+        elif self.tail_floor_damping and r < d_space:
+            tail_e = max(0.0, total_energy - float(sigma_desc.sum().item()))
+            sigma_q = tail_e / float(d_space - r)
+        else:
+            # Truncated tail already has gain 1.0 >= open_gain_threshold
+            sigma_q = 0.0
+
+        # Tiny (1 + 1e-6) FP32 safety margin guarantees a_i >= tau_open without rounding boundary flips
+        ratio = self.open_gain_threshold / (1.0 - self.open_gain_threshold)
+        lambda_open = ratio * sigma_q * (1.0 + 1e-6) if sigma_q > 0.0 else 0.0
+        lambda_eff = max(base_lambda_eff, lambda_open)
+        max_core_open_cap = max(0, d_space - k_open)
+        return lambda_eff, lambda_open, max_core_open_cap
+
     def _apply_hybrid_hard_core(
         self,
         sigma: torch.Tensor,
         d_vec: torch.Tensor,
         total_energy: float,
         d_space: int,
+        max_core_override: Optional[int] = None,
     ) -> Tuple[torch.Tensor, int]:
         """
         Hybrid Hard-Core / Soft-Tail Spectral Gate (SNS-QuanTA++):
         Enforces near-hard damping (`>= hard_core_damping`) on the compact dominant
-        causal Fisher core covering `hard_core_energy` (capped at `max_hard_core_ratio * d_space`
-        so late tasks never saturate), while keeping the non-causal tail smoothly open.
+        sensitivity-weighted core covering up to `hard_core_energy` (subject to the hard cap
+        `max_hard_core_ratio * d_space`, and never overlapping the `k_open` openness-guaranteed
+        tail when `adaptive_damping=True`).
         """
         if (
             self.projection_mode != "soft"
@@ -305,6 +358,10 @@ class SharedCovarianceRegistry:
         cum = torch.cumsum(sigma, dim=0) / total_energy
         m_core = int((cum < self.hard_core_energy).sum().item()) + 1
         max_core = max(1, int(math.floor(self.max_hard_core_ratio * float(d_space))))
+        if max_core_override is not None:
+            max_core = min(max_core, int(max_core_override))
+        if max_core <= 0:
+            return d_vec, 0
         m_core = min(m_core, max_core, int(sigma.numel()))
         d_out = d_vec.clone()
         d_out[:m_core] = torch.clamp(d_out[:m_core], min=self.hard_core_damping)
@@ -369,7 +426,10 @@ class SharedCovarianceRegistry:
         sigma_r = evals_clamped[-r:].flip(0).contiguous()
         U_r = evecs[:, -r:].flip(1).contiguous()
 
-        lambda_eff = self.effective_damping(damping_lambda, task_idx=task_idx)
+        lambda_base = self.effective_damping(damping_lambda, task_idx=task_idx)
+        lambda_eff, lambda_open, max_core_cap = self._compute_adaptive_lambda(
+            lambda_base, sigma_r, total_energy, d_in
+        )
         if self.projection_mode == "soft":
             if lambda_eff <= 0.0:
                 d_r = torch.ones_like(sigma_r)
@@ -380,7 +440,9 @@ class SharedCovarianceRegistry:
         else:  # pragma: no cover
             return None, None, {"active": False}
 
-        d_r, m_hard_core = self._apply_hybrid_hard_core(sigma_r, d_r, total_energy, d_in)
+        d_r, m_hard_core = self._apply_hybrid_hard_core(
+            sigma_r, d_r, total_energy, d_in, max_core_override=max_core_cap if self.adaptive_damping else None
+        )
 
         top_energy = float(sigma_r.sum().item())
         energy_ratio = top_energy / max(total_energy, 1e-12)
@@ -395,17 +457,24 @@ class SharedCovarianceRegistry:
         leak_energy = float((sigma_r * g_r.pow(2)).sum().item()) + tail_energy * (g_tail * g_tail)
         energy_leakage_ratio = leak_energy / max(total_energy, 1e-12)
         free_dims_gt05 = int((g_r > 0.5).sum().item()) + ((d_in - r) if g_tail > 0.5 else 0)
+        free_dims_open = int((g_r >= self.open_gain_threshold - 1e-6).sum().item()) + (
+            (d_in - r) if g_tail >= self.open_gain_threshold - 1e-6 else 0
+        )
 
         diagnostics = {
             "active": True,
             "r": r,
             "m_hard_core": m_hard_core,
             "full_spectrum": bool(r >= d_in),
+            "lambda_base": lambda_base,
+            "lambda_open": lambda_open,
             "lambda_eff": lambda_eff,
             "trace": total_energy,
             "top_energy_ratio": energy_ratio,
             "energy_leakage_ratio": energy_leakage_ratio,
             "free_dims_gt05": free_dims_gt05,
+            "free_dims_open": free_dims_open,
+            "open_fraction": float(free_dims_open) / float(max(d_in, 1)),
             "d_tail": d_tail,
             "sigma_max": float(sigma_r[0].item()),
             "sigma_min_r": float(sigma_r[-1].item()),
@@ -493,7 +562,10 @@ class SharedCovarianceRegistry:
         Z_res = evecs_small[:, -r_res:].flip(1).contiguous()
         V_res = (q_perp @ Z_res).contiguous()
 
-        lambda_eff = self.effective_damping(damping_lambda, task_idx=task_idx)
+        lambda_base = self.effective_damping(damping_lambda, task_idx=task_idx)
+        lambda_eff, lambda_open, max_core_cap = self._compute_adaptive_lambda(
+            lambda_base, sigma_res, res_total_energy, d_res
+        )
         if self.projection_mode == "soft":
             if lambda_eff <= 0.0:
                 d_res_vec = torch.ones_like(sigma_res)
@@ -503,7 +575,11 @@ class SharedCovarianceRegistry:
             d_res_vec = torch.ones_like(sigma_res)
 
         d_res_vec, m_hard_core = self._apply_hybrid_hard_core(
-            sigma_res, d_res_vec, res_total_energy, d_res
+            sigma_res,
+            d_res_vec,
+            res_total_energy,
+            d_res,
+            max_core_override=max_core_cap if self.adaptive_damping else None,
         )
 
         top_res_energy = float(sigma_res.sum().item())
@@ -522,6 +598,9 @@ class SharedCovarianceRegistry:
         leak_e = float((sigma_res * g_res.pow(2)).sum().item()) + tail_e * (g_tail * g_tail)
         energy_leakage_ratio = leak_e / max(res_total_energy, 1e-12)
         free_dims_gt05 = int((g_res > 0.5).sum().item()) + ((d_res - r_res) if g_tail > 0.5 else 0)
+        free_dims_open = int((g_res >= self.open_gain_threshold - 1e-6).sum().item()) + (
+            (d_res - r_res) if g_tail >= self.open_gain_threshold - 1e-6 else 0
+        )
 
         res_energy_ratio = top_res_energy / max(res_total_energy, 1e-12)
         diagnostics = {
@@ -532,11 +611,15 @@ class SharedCovarianceRegistry:
             "r": p + r_res,
             "m_hard_core": m_hard_core,
             "full_spectrum": bool(r_res >= d_res),
+            "lambda_base": lambda_base,
+            "lambda_open": lambda_open,
             "lambda_eff": lambda_eff,
             "trace": res_total_energy,
             "top_energy_ratio": res_energy_ratio,
             "energy_leakage_ratio": energy_leakage_ratio,
             "free_dims_gt05": free_dims_gt05,
+            "free_dims_open": free_dims_open,
+            "open_fraction": float(free_dims_open) / float(max(d_res, 1)),
             "d_tail": d_tail,
             "sigma_max": float(sigma_res[0].item()) if r_res > 0 else 0.0,
             "sigma_min_r": float(sigma_res[-1].item()) if r_res > 0 else 0.0,
@@ -628,6 +711,9 @@ class SharedCovarianceRegistry:
             "hard_core_energy": self.hard_core_energy,
             "hard_core_damping": self.hard_core_damping,
             "max_hard_core_ratio": self.max_hard_core_ratio,
+            "adaptive_damping": self.adaptive_damping,
+            "open_ratio": self.open_ratio,
+            "open_gain_threshold": self.open_gain_threshold,
             "num_tasks_accumulated": self.num_tasks_accumulated,
             "group_dims": dict(self._group_dims),
             "group_layers": {k: list(v) for k, v in self._group_layers.items()},
@@ -646,6 +732,9 @@ class SharedCovarianceRegistry:
         self.hard_core_energy = float(state.get("hard_core_energy", 0.0))
         self.hard_core_damping = float(state.get("hard_core_damping", 0.99))
         self.max_hard_core_ratio = float(state.get("max_hard_core_ratio", 0.45))
+        self.adaptive_damping = bool(state.get("adaptive_damping", False))
+        self.open_ratio = float(state.get("open_ratio", 0.75))
+        self.open_gain_threshold = float(state.get("open_gain_threshold", 0.5))
         self.num_tasks_accumulated = int(state["num_tasks_accumulated"])
         self._group_dims = dict(state["group_dims"])
         self._group_layers = {k: list(v) for k, v in state["group_layers"].items()}
@@ -805,18 +894,22 @@ class CovarianceCollector:
 
 class FisherCovarianceCollector:
     """
-    Sensitivity-Weighted (Causal Fisher) Input Covariance Collector (SNS-QuanTA++):
-        C_Fisher^(t)[g] = (1 / sum w_n) * sum_{n in valid} w_n * x_n x_n^T,
-        where w_n = || dL / dy_n ||_2^2 is the exact causal output sensitivity of token n.
+    Gradient-Sensitivity-Weighted (GSW / Fisher-Inspired) Activation Covariance Collector:
+        C_GSW^(t)[g] = (1 / sum w_n) * sum_{n in valid} w_n * x_n x_n^T,
+        where w_n = || dL / dy_n ||_2^2 (or w_n = 1[|| dL / dy_n ||_2^2 > 0] when `binary_mask=True`
+        for the Masked-Covariance ablation baseline).
 
-    Key advantages over unweighted all-token CovarianceCollector:
-    - Automatically assigns EXACT weight 0.0 to discarded tokens (e.g. 196/197 spatial tokens
-      in CLIP ViT Block 11 out_proj and non-[EOS] tokens in CLIP Text Block 11).
-    - Downweights uninformative background patches in deep blocks 6..11, concentrating >95%
-      of Fisher forgetting risk into ~15-25 causal directions per task instead of an isotropic
-      high-rank blob.
-    - Requires zero weight gradients (works when all backbone weights have `requires_grad=False`,
-      so long as input activations require grad) and accumulates strictly in CPU FP32.
+    Mathematical grounding (Cauchy-Schwarz upper bound):
+        sum_n (g_n^T Delta_W x_n)^2 <= (sum_n w_n) * tr(Delta_W C_GSW^(t) Delta_W^T),
+    so minimizing/damping tr(Delta_W C_GSW Delta_W^T) directly upper-bounds the sum of squared
+    first-order per-token loss perturbations while strictly zeroing discarded tokens (e.g., 196/197
+    non-[CLS] patches in CLIP ViT Block 11 out_proj/q_proj and non-[EOS] tokens in Text Block 11).
+
+    Implementation guarantees (v2.2):
+    - Exact global relative weighting across batches and (when shared) across Q/K/V via online
+      max-scale rescaling (zero FP32 overflow/underflow without distorting batch/layer ratios).
+    - Graceful fallback to unweighted input covariance if all token gradients vanish (`all w_n == 0`).
+    - Zero parameter gradients allocated (runs on merged weights with input/embedding grads enabled).
     """
 
     def __init__(
@@ -825,15 +918,18 @@ class FisherCovarianceCollector:
         named_layers: Dict[str, SNSQuanTALinear],
         max_tokens_per_batch_chunk: int = 8192,
         fallback_to_input: bool = True,
+        binary_mask: bool = False,
     ):
         self.registry = registry
         self.named_layers = named_layers
         self.max_tokens_per_batch_chunk = max_tokens_per_batch_chunk
         self.fallback_to_input = bool(fallback_to_input)
+        self.binary_mask = bool(binary_mask)
 
         self._handles: List[torch.utils.hooks.RemovableHandle] = []
         self._task_accum: Dict[str, torch.Tensor] = {}
         self._weight_sums: Dict[str, float] = {}
+        self._weight_scales: Dict[str, float] = {}
         self._fallback_accum: Dict[str, torch.Tensor] = {}
         self._fallback_counts: Dict[str, int] = {}
         self._current_mask: Optional[torch.Tensor] = None
@@ -930,19 +1026,39 @@ class FisherCovarianceCollector:
                         w_raw = torch.sum(g_f32 * g_f32, dim=-1)
                         fin_w = torch.isfinite(w_raw) & (w_raw > 0.0)
                         if not fin_w.any():
+                            if is_group_rep:
+                                self._accumulate_unweighted_fallback(group, x_saved, mask_snap, d_in)
                             return
-                        # Normalize per-batch sensitivity mean to O(1) to avoid FP32 underflow/overflow
-                        # while preserving exact relative weights and keeping w==0 tokens strictly zero.
-                        w_mean = float(w_raw[fin_w].mean().item())
-                        if not math.isfinite(w_mean) or w_mean <= 0.0:
-                            return
-                        w_norm = torch.where(fin_w, w_raw / w_mean, torch.zeros_like(w_raw))
+
+                        if self.binary_mask:
+                            # Masked Covariance baseline: w_n = 1[||g_n||_2^2 > 0] (drops discarded
+                            # tokens without gradient-magnitude weighting).
+                            w_scaled = fin_w.to(dtype=torch.float32)
+                        else:
+                            # Exact online max-scale rescaling: preserves exact global ratios w_n / sum(w)
+                            # across all batches and (if shared) across Q/K/V without FP32 underflow/overflow.
+                            batch_max = float(w_raw[fin_w].max().item())
+                            if not math.isfinite(batch_max) or batch_max <= 0.0:
+                                if is_group_rep:
+                                    self._accumulate_unweighted_fallback(group, x_saved, mask_snap, d_in)
+                                return
+                            cur_scale = self._weight_scales[group]
+                            if cur_scale <= 0.0:
+                                self._weight_scales[group] = batch_max
+                                cur_scale = batch_max
+                            elif batch_max > cur_scale:
+                                ratio = cur_scale / batch_max
+                                self._task_accum[group].mul_(ratio)
+                                self._weight_sums[group] *= ratio
+                                self._weight_scales[group] = batch_max
+                                cur_scale = batch_max
+                            w_scaled = torch.where(fin_w, w_raw / cur_scale, torch.zeros_like(w_raw))
 
                         chunk = self.max_tokens_per_batch_chunk
                         w_added = 0.0
                         for start in range(0, n_valid, chunk):
                             xc = x_valid[start : start + chunk].float()
-                            wc = w_norm[start : start + chunk]
+                            wc = w_scaled[start : start + chunk]
                             keep = (wc > 0.0) & torch.isfinite(xc).all(dim=-1) & torch.isfinite(wc)
                             if not keep.any():
                                 continue
@@ -970,6 +1086,7 @@ class FisherCovarianceCollector:
             d_in = rep_layer.in_features
             self._task_accum[group] = torch.zeros((d_in, d_in), dtype=torch.float32, device="cpu")
             self._weight_sums[group] = 0.0
+            self._weight_scales[group] = 0.0
             self._fallback_accum[group] = torch.zeros((d_in, d_in), dtype=torch.float32, device="cpu")
             self._fallback_counts[group] = 0
             for idx, lname in enumerate(layer_names):
@@ -1011,6 +1128,7 @@ class FisherCovarianceCollector:
         self.registry.num_tasks_accumulated += 1
         self._task_accum.clear()
         self._weight_sums.clear()
+        self._weight_scales.clear()
         self._fallback_accum.clear()
         self._fallback_counts.clear()
         return stats

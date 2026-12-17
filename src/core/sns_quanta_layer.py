@@ -269,12 +269,16 @@ class SNSQuanTALinear(nn.Linear):
 
     @torch.no_grad()
     def materialize_operator_fp32_cpu(self, use_anchor: bool = False) -> torch.Tensor:
-        """Materialize full `(out_features, in_features)` QuanTA matrix in FP32 on CPU."""
+        """Materialize exact `(out_features, in_features)` QuanTA matrix in FP32 on CPU."""
         tensors = self._ordered_gate_tensors(
             use_anchor=use_anchor, device=torch.device("cpu"), dtype=torch.float32
         )
-        full_mat = self.einsum_engine.materialize_matrix(tensors, use_opt_einsum=self.use_opt_einsum)
-        return full_mat[: self.out_features, : self.in_features].contiguous()
+        return self.einsum_engine.materialize_rectangular_matrix(
+            tensors,
+            out_features=self.out_features,
+            in_features=self.in_features,
+            use_opt_einsum=self.use_opt_einsum,
+        ).contiguous()
 
     @staticmethod
     def _apply_right_projector(
@@ -569,12 +573,16 @@ class SNSQuanTALinear(nn.Linear):
 
         amp_device = x_proj.device.type if x_proj.device.type in ("cuda", "cpu") else "cpu"
         if self.materialize_threshold > 0 and num_tokens >= self.materialize_threshold:
-            # Dual-Path Auto-Dispatch: materialize 6-gate T_full in strict FP32 (prevents FP16 overflow),
-            # then dispatch single Tensor Core GEMM in activation dtype.
+            # Dual-Path Auto-Dispatch: materialize exact (out_features, in_features) slice in FP32
+            # (4x leaner for rectangular MLP fc1) then dispatch single Tensor Core GEMM.
             with torch.amp.autocast(device_type=amp_device, enabled=False):
-                T_full = self.einsum_engine.materialize_matrix(tensors_f32, use_opt_einsum=self.use_opt_einsum)
-            T_slice = T_full[: self.out_features, : self.in_features].to(dtype=target_dtype)
-            delta_y = F.linear(x_2d, T_slice)
+                T_slice = self.einsum_engine.materialize_rectangular_matrix(
+                    tensors_f32,
+                    out_features=self.out_features,
+                    in_features=self.in_features,
+                    use_opt_einsum=self.use_opt_einsum,
+                )
+            delta_y = F.linear(x_2d, T_slice.to(dtype=target_dtype))
             return delta_y.reshape(*orig_shape[:-1], self.out_features)
 
         with torch.amp.autocast(device_type=amp_device, enabled=False):
@@ -609,8 +617,12 @@ class SNSQuanTALinear(nn.Linear):
         tensors_f32 = self._ordered_gate_tensors(use_anchor=False, dtype=torch.float32)
 
         with torch.amp.autocast(device_type=amp_device, enabled=False):
-            T_full = self.einsum_engine.materialize_matrix(tensors_f32, use_opt_einsum=self.use_opt_einsum)
-            T_slice = T_full[: self.out_features, : self.in_features]
+            T_slice = self.einsum_engine.materialize_rectangular_matrix(
+                tensors_f32,
+                out_features=self.out_features,
+                in_features=self.in_features,
+                use_opt_einsum=self.use_opt_einsum,
+            )
             if self.P_proj is not None:
                 P_f32 = self.P_proj if self.P_proj.dtype == torch.float32 else self.P_proj.float()
                 T_eff = T_slice @ P_f32

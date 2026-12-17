@@ -1003,3 +1003,310 @@ def test_garrote_and_soft_svt_merge_denoising_and_global_depth_indexing():
     expected_b6 = 0.35 * (0.2 + 0.8 * (6.0 / 11.0))
     assert m12.encoder.layers[6].mlp.fc1.alpha == pytest.approx(expected_b6, abs=1e-6)
     assert m12.encoder.layers[11].mlp.fc1.alpha == pytest.approx(0.35, abs=1e-6)
+
+
+def test_adaptive_spectral_damping_fixes_flat_spectrum_counterexample():
+    """
+    Verify SNS-QuanTA++ v2.2 Spectrum-Adaptive Openness-Guaranteed Damping against
+    the flat-spectrum counterexample (sigma_i = t - 1 at t = 11, lambda_0 = 1.2, sqrt):
+    - Fixed `sqrt` collapses pass-through gain to ~27.5% (< 50%) on ALL residual dims.
+    - `adaptive_damping=True` (`open_ratio=0.75, open_gain_threshold=0.50`) strictly
+      guarantees >= floor(0.75 * d_res) dims have gain a_i >= 0.50 while keeping Hard-Core
+      damping >= 0.95 and exact W_p invariance (< 1e-5).
+    """
+    torch.manual_seed(123)
+    d = 64
+    model = nn.Module()
+    model.vision_model = nn.Linear(d, d, bias=False)
+    layers = inject_adapters(
+        model,
+        method="sns_quanta",
+        target_modules=["vision_model"],
+        per_dim_features=[4, 4, 2, 2],
+        alpha=0.65,
+        r_null=d,
+        damping_lambda=1.2,
+        init_mode="orthogonal",
+    )
+    layer = layers["vision_model"]
+
+    # Flat spectrum at Task 11: C_cum = 10 * I (every eigenvalue sigma_i == 10.0)
+    c_flat = 10.0 * torch.eye(d, dtype=torch.float32)
+
+    reg_fixed = SharedCovarianceRegistry(
+        trace_normalize=False,
+        projection_mode="soft",
+        time_scaling="sqrt",
+        hard_core_energy=0.65,
+        hard_core_damping=0.95,
+        max_hard_core_ratio=0.25,
+        adaptive_damping=False,
+    )
+    reg_fixed.register_layers(layers)
+    reg_fixed.init_pretrained_subspaces(layers, energy_ratio_vision=0.50)
+    reg_fixed._c_cum["vision_model"].copy_(c_flat)
+    _, d_fix, _, diag_fix = reg_fixed.compute_layer_projector(
+        "vision_model", "vision_model", r_null=d, damping_lambda=1.2, task_idx=11
+    )
+    # Fixed sqrt fails openness on flat spectrum: a_i = 1.2*sqrt(10)/(10 + 1.2*sqrt(10)) ~= 27.5%
+    assert diag_fix["free_dims_open"] == 0
+    assert diag_fix["open_fraction"] == 0.0
+
+    reg_adapt = SharedCovarianceRegistry(
+        trace_normalize=False,
+        projection_mode="soft",
+        time_scaling="sqrt",
+        hard_core_energy=0.65,
+        hard_core_damping=0.95,
+        max_hard_core_ratio=0.25,
+        adaptive_damping=True,
+        open_ratio=0.75,
+        open_gain_threshold=0.50,
+    )
+    reg_adapt.register_layers(layers)
+    reg_adapt.init_pretrained_subspaces(layers, energy_ratio_vision=0.50)
+    reg_adapt._c_cum["vision_model"].copy_(c_flat)
+    U_ad, d_ad, tail_ad, diag_ad = reg_adapt.compute_layer_projector(
+        "vision_model", "vision_model", r_null=d, damping_lambda=1.2, task_idx=11
+    )
+    p = diag_ad["p_pretrained"]
+    d_res = d - p
+    k_open = int(0.75 * d_res)
+    gains_res = 1.0 - d_ad[p:]
+    assert int((gains_res >= 0.50 - 1e-6).sum().item()) >= k_open
+    assert diag_ad["free_dims_open"] >= k_open
+    assert diag_ad["open_fraction"] >= float(k_open) / float(d_res) - 1e-6
+    # Hard-Core still stays tightly locked (>= 0.95) on top non-open dimensions
+    assert diag_ad["m_hard_core"] >= 1
+    assert diag_ad["m_hard_core"] <= d_res - k_open
+    assert float(d_ad[p].item()) >= 0.95 - 1e-6
+
+    # Exact W_p invariance still holds under adaptive projector
+    layer.prepare_for_task(U_ad, d_ad, d_tail=tail_ad)
+    with torch.no_grad():
+        for k in layer.quanta_weights:
+            layer.quanta_weights[k].add_(torch.randn_like(layer.quanta_weights[k]) * 0.05)
+    dw = layer.get_effective_delta_w()
+    w_p = reg_adapt._pretrained_w_p["vision_model"]
+    assert (dw @ w_p).abs().max().item() < 1e-5
+
+    # State dict round-trip preserves adaptive_damping settings
+    sd = reg_adapt.state_dict()
+    reg_restored = SharedCovarianceRegistry()
+    reg_restored.load_state_dict(sd)
+    assert reg_restored.adaptive_damping is True
+    assert reg_restored.open_ratio == pytest.approx(0.75)
+    assert reg_restored.open_gain_threshold == pytest.approx(0.50)
+
+
+def test_gsw_covariance_separate_qkv_exact_online_scale_causal_mask_and_zero_grad_fallback():
+    """
+    Verify all SNS-QuanTA++ v2.2 FisherCovarianceCollector fixes:
+    1. Separate per-layer Q/K/V GSW covariance isolates token-0 [CLS] sensitivity on q_proj
+       while preserving full attended patch sensitivity on k_proj/v_proj.
+    2. Exact online max-scale rescaling matches ground-truth global sum(w_n x_n x_n^T)/sum(w_n)
+       across batches with 10,000x gradient scale jumps AND across shared Q/K/V without dilution.
+    3. Cauchy-Schwarz upper bound holds: sum_n (g_n^T dW x_n)^2 <= (sum_n w_n) tr(dW C_GSW dW^T).
+    4. `binary_mask=True` (`causal_mask` ablation) drops discarded tokens with equal weight 1 on active tokens.
+    5. `all w_n == 0` gracefully falls back to unweighted input covariance when fallback_to_input=True.
+    """
+    torch.manual_seed(31)
+    d = 32
+    q_lin = SNSQuanTALinear(d, d, per_dim_features=[4, 2, 2, 2], shared_input_group="blk.q_proj", bias=False)
+    k_lin = SNSQuanTALinear(d, d, per_dim_features=[4, 2, 2, 2], shared_input_group="blk.k_proj", bias=False)
+    v_lin = SNSQuanTALinear(d, d, per_dim_features=[4, 2, 2, 2], shared_input_group="blk.v_proj", bias=False)
+    layers_sep = {"blk.q_proj": q_lin, "blk.k_proj": k_lin, "blk.v_proj": v_lin}
+
+    # Build orthonormal subspaces: token 0 lives in B_cls, tokens 1..7 live in orthogonal B_patch
+    B, L = 8, 8
+    Q_basis, _ = torch.linalg.qr(torch.randn(d, 8))
+    B_cls = Q_basis[:, :4]
+    B_patch = Q_basis[:, 4:]
+    x_cls = torch.randn(B, 1, 4) @ B_cls.T
+    x_patch = 5.0 * (torch.randn(B, L - 1, 4) @ B_patch.T)
+    x = torch.cat([x_cls, x_patch], dim=1).detach().requires_grad_(True)
+
+    # 1. Separate Q/K/V: CLS attends to all tokens via K and V, but only CLS query is used!
+    reg_sep = SharedCovarianceRegistry(trace_normalize=True)
+    reg_sep.register_layers(layers_sep)
+    with FisherCovarianceCollector(reg_sep, layers_sep) as col:
+        q_out = q_lin(x)
+        k_out = k_lin(x)
+        v_out = v_lin(x)
+        # CLS query (token 0 only) attends to all keys/values (tokens 0..7)
+        scores = torch.matmul(q_out[:, :1, :], k_out.transpose(-2, -1)) / (d ** 0.5)
+        cls_attn = torch.matmul(torch.softmax(scores, dim=-1), v_out).squeeze(1)
+        loss = cls_attn.pow(2).sum()
+        loss.backward()
+        col.finalize()
+
+    c_q = reg_sep.get_c_cum("blk.q_proj")
+    c_k = reg_sep.get_c_cum("blk.k_proj")
+    c_v = reg_sep.get_c_cum("blk.v_proj")
+    # q_proj MUST have ~0 energy on non-CLS patch subspace, while k_proj & v_proj capture B_patch!
+    q_patch_e = float(torch.trace(B_patch.T @ c_q @ B_patch).item())
+    q_cls_e = float(torch.trace(B_cls.T @ c_q @ B_cls).item())
+    k_patch_e = float(torch.trace(B_patch.T @ c_k @ B_patch).item())
+    v_patch_e = float(torch.trace(B_patch.T @ c_v @ B_patch).item())
+    assert q_cls_e > 10.0
+    assert q_patch_e < 1e-4 * q_cls_e
+    assert k_patch_e > 1.0 and v_patch_e > 1.0
+
+    # 2. Exact online max-scale rescaling across 2 batches with 100x gradient amplitude jump (10,000x w jump)
+    lin = SNSQuanTALinear(d, d, per_dim_features=[4, 2, 2, 2], shared_input_group="g", bias=False)
+    reg_exact = SharedCovarianceRegistry(trace_normalize=False)
+    reg_exact.register_layers({"g": lin})
+
+    x1 = torch.randn(4, 5, d)
+    g1 = torch.randn(4, 5, d) * 1e-2  # tiny gradient batch
+    x2 = torch.randn(4, 5, d)
+    g2 = torch.randn(4, 5, d) * 1.0   # 100x larger gradient batch (10,000x weight!)
+    with FisherCovarianceCollector(reg_exact, {"g": lin}) as col:
+        for xb, gb in ((x1, g1), (x2, g2)):
+            xb_req = xb.detach().clone().requires_grad_(True)
+            yb = lin(xb_req)
+            (yb * gb).sum().backward()
+        col.finalize()
+
+    # Ground-truth exact double-precision weighted covariance + Cauchy-Schwarz check
+    x_all = torch.cat([x1.reshape(-1, d), x2.reshape(-1, d)], dim=0).double()
+    g_all = torch.cat([g1.reshape(-1, d), g2.reshape(-1, d)], dim=0).double()
+    w_all = (g_all * g_all).sum(dim=-1)
+    c_gt = ((x_all.T * w_all) @ x_all) / w_all.sum()
+    c_got = reg_exact.get_c_cum("g").double()
+    assert (c_got - c_gt).abs().max().item() < 1e-4
+
+    # Verify Cauchy-Schwarz upper bound numerically for arbitrary Delta_W
+    dw_rand = torch.randn(d, d, dtype=torch.float64) * 0.1
+    lhs_cs = ((g_all * (x_all @ dw_rand.T)).sum(dim=-1).pow(2)).sum().item()
+    rhs_cs = float(w_all.sum().item()) * float(torch.trace(dw_rand @ c_got @ dw_rand.T).item())
+    assert lhs_cs <= rhs_cs + 1e-5
+
+    # 3. `binary_mask=True` (`causal_mask`) ignores gradient magnitude among active tokens while zeroing dead tokens
+    reg_mask = SharedCovarianceRegistry(trace_normalize=False)
+    reg_mask.register_layers({"g": lin})
+    x_m = torch.randn(4, 6, d).detach().requires_grad_(True)
+    g_m = torch.zeros(4, 6, d)
+    g_m[:, 0, :] = 0.01   # tiny nonzero grad
+    g_m[:, 1, :] = 100.0  # huge nonzero grad (both should get identical weight 1.0 under binary_mask!)
+    with FisherCovarianceCollector(reg_mask, {"g": lin}, binary_mask=True) as col:
+        (lin(x_m) * g_m).sum().backward()
+        col.finalize()
+    x_active = x_m.detach()[:, :2, :].reshape(-1, d)
+    c_mask_gt = (x_active.T @ x_active) / float(x_active.shape[0])
+    assert (reg_mask.get_c_cum("g") - c_mask_gt).abs().max().item() < 1e-5
+
+    # 4. Graceful fallback when output.requires_grad=True but ALL gradients are 0 (`all w_n == 0`)
+    reg_zero = SharedCovarianceRegistry(trace_normalize=True)
+    reg_zero.register_layers({"g": lin})
+    x_z = torch.randn(4, 6, d).detach().requires_grad_(True)
+    with FisherCovarianceCollector(reg_zero, {"g": lin}, fallback_to_input=True) as col:
+        y_z = lin(x_z)
+        (y_z * 0.0).sum().backward()
+        stats_z = col.finalize()
+    assert stats_z["g"]["fisher_weighted"] == 0.0
+    assert float(reg_zero.get_c_cum("g").trace().item()) == pytest.approx(float(d), rel=1e-4)
+
+
+def test_constructive_rank_attainability_and_telescoping_tensor_anchor_bounds():
+    """
+    Verify corrected Theorem 2 (constructive high-rank attainability via T^(1) = c * S^(1))
+    and corrected Theorem 4 (exact telescoping spectral & Frobenius Tensor-Anchor bounds).
+    """
+    torch.manual_seed(42)
+
+    # 1. Constructive rank attainability for BOTH square Attention (64x64) and rectangular fc1 (256x64)
+    for d_out, d_in, pdf in ((64, 64, [4, 4, 2, 2]), (256, 64, [4, 4, 4, 4])):
+        base = nn.Linear(d_in, d_out, bias=False)
+        layer = SNSQuanTALinear.from_linear(
+            base, per_dim_features=pdf, alpha=0.5, init_mode="orthogonal"
+        )
+        p = 16
+        Q_full, _ = torch.linalg.qr(torch.randn(d_in, d_in))
+        W_p = Q_full[:, :p]
+        V_res = Q_full[:, p:]
+        U_uni = torch.cat([W_p, V_res], dim=1)
+        d_uni = torch.cat([torch.ones(p), torch.full((d_in - p,), 0.4)])
+
+        layer.prepare_for_task(U_uni, d_uni)
+        with torch.no_grad():
+            first_key = layer._gate_keys[0]
+            layer.quanta_weights[first_key].mul_(2.5)  # c = 2.5 != 1 -> T - S = 1.5 * S
+
+        T_mat = layer.materialize_operator_fp32_cpu(use_anchor=False)
+        S_mat = layer.materialize_operator_fp32_cpu(use_anchor=True)
+        A_t = T_mat - S_mat
+        assert int(torch.linalg.matrix_rank(A_t, tol=1e-4).item()) == d_in
+        dw = layer.get_effective_delta_w(U_uni, d_uni)
+        assert int(torch.linalg.matrix_rank(dw, tol=1e-4).item()) == d_in - p
+        assert (dw @ W_p).abs().max().item() < 1e-5
+
+    # 2. Exact telescoping spectral and Frobenius Tensor-Anchor bounds
+    d = 64
+    pdf = [4, 4, 2, 2]
+    layer = SNSQuanTALinear(d, d, per_dim_features=pdf, alpha=1.0, init_mode="orthogonal")
+    layer.prepare_for_task(None, None)
+    with torch.no_grad():
+        for k in layer._gate_keys:
+            layer.quanta_weights[k].add_(torch.randn_like(layer.quanta_weights[k]) * 0.03)
+
+    T_mat = layer.materialize_operator_fp32_cpu(use_anchor=False)
+    S_mat = layer.materialize_operator_fp32_cpu(use_anchor=True)
+    diff_op = T_mat - S_mat
+
+    spec_norms = []
+    frob_diffs = []
+    gate_dims = []
+    for k in layer._gate_keys:
+        t_mat = layer.quanta_weights[k].detach().cpu().float()
+        s_mat = getattr(layer, f"anchor_{k}").detach().cpu().float()
+        s0, s1, s2, s3 = t_mat.shape
+        d_gate = s0 * s1
+        t2 = t_mat.reshape(d_gate, d_gate)
+        s2_m = s_mat.reshape(d_gate, d_gate)
+        spec_norms.append(float(torch.linalg.matrix_norm(t2, ord=2).item()))
+        frob_diffs.append(float(torch.linalg.matrix_norm(t2 - s2_m, ord="fro").item()))
+        gate_dims.append(d_gate)
+
+    M_T = max(spec_norms)
+    n_t = len(gate_dims)
+    sum_sq = sum(f * f for f in frob_diffs)
+    bound_spec = (sum(M_T ** (2 * a) for a in range(n_t)) ** 0.5) * (sum_sq ** 0.5)
+    bound_frob = (
+        sum((d / float(gate_dims[a])) * (M_T ** (2 * a)) for a in range(n_t)) ** 0.5
+    ) * (sum_sq ** 0.5)
+
+    actual_spec = float(torch.linalg.matrix_norm(diff_op, ord=2).item())
+    actual_frob = float(torch.linalg.matrix_norm(diff_op, ord="fro").item())
+    assert actual_spec <= bound_spec + 1e-5
+    assert actual_frob <= bound_frob + 1e-5
+
+
+def test_rectangular_quanta_materialization_matches_full_forward_and_backward():
+    """Verify 4x memory-efficient rectangular QuanTA materialization matches full materialization + slice
+    in both forward output and all gate gradients (exact algebraic equivalence)."""
+    torch.manual_seed(55)
+    for out_f, in_f, pdf in (
+        (128, 32, [4, 4, 4, 2]),   # Exact fc1-style 4x input slice (32 = 1 * 32 vs 128 = 4 * 32)
+        (128, 45, [4, 4, 4, 2]),   # Non-multiple input slice (k_in = 2 -> 64 -> slice 45)
+        (32, 128, [4, 4, 4, 2]),   # Exact 4x output slice
+    ):
+        engine = QuantaEinsumEngine(pdf)
+        base_tensors = [torch.randn(s, dtype=torch.float32) * 0.25 for s in engine.tensor_shapes]
+        g_out = torch.randn(out_f, in_f, dtype=torch.float32)
+
+        for use_oe in (True, False):
+            t_full = [t.clone().requires_grad_(True) for t in base_tensors]
+            t_rect = [t.clone().requires_grad_(True) for t in base_tensors]
+
+            m_full = engine.materialize_matrix(t_full, use_opt_einsum=use_oe)[:out_f, :in_f]
+            m_rect = engine.materialize_rectangular_matrix(
+                t_rect, out_features=out_f, in_features=in_f, use_opt_einsum=use_oe
+            )
+            assert m_rect.shape == (out_f, in_f)
+            assert (m_rect - m_full).abs().max().item() < 1e-5
+
+            (m_full * g_out).sum().backward()
+            (m_rect * g_out).sum().backward()
+            for tf, tr in zip(t_full, t_rect):
+                assert (tf.grad - tr.grad).abs().max().item() < 1e-5

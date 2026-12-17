@@ -439,6 +439,13 @@ def main(args: argparse.Namespace) -> Dict[str, Any]:
         else cfg["adapter"].get("materialize_threshold", 2048)
     )
 
+    init_mode = args.init_mode or str(cfg["adapter"].get("init_mode", "orthogonal"))
+    alpha_schedule = cfg["adapter"].get("alpha_schedule", "uniform")
+    alpha_min_ratio = float(cfg["adapter"].get("alpha_min_ratio", 0.2))
+    depth_global_indexing = bool(cfg["adapter"].get("depth_global_indexing", True))
+    merge_denoising_energy = float(cfg["adapter"].get("merge_denoising_energy", 1.0))
+    merge_denoising_mode = str(cfg["adapter"].get("merge_denoising_mode", "garrote"))
+
     inject_adapters(
         model=model,
         method=method,
@@ -446,10 +453,15 @@ def main(args: argparse.Namespace) -> Dict[str, Any]:
         prefix_filter=cfg["model"].get("prefix_filter", "language_model"),
         per_dim_features=per_dim,
         alpha=cfg["adapter"].get("alpha", 1.0),
-        alpha_schedule=cfg["adapter"].get("alpha_schedule", "uniform"),
+        alpha_schedule=alpha_schedule,
+        alpha_min_ratio=alpha_min_ratio,
+        depth_global_indexing=depth_global_indexing,
         r_null=r_null,
         damping_lambda=damping_lambda,
         quanta_dropout=cfg["adapter"].get("quanta_dropout", 0.0),
+        init_mode=init_mode,
+        merge_denoising_energy=merge_denoising_energy,
+        merge_denoising_mode=merge_denoising_mode,
         lora_r=lora_r,
         lora_alpha=lora_alpha,
         lora_dropout=cfg["adapter"].get("lora_dropout", 0.0),
@@ -459,11 +471,31 @@ def main(args: argparse.Namespace) -> Dict[str, Any]:
         use_opt_einsum=cfg["adapter"].get("use_opt_einsum", True),
     )
 
+    hard_core_energy = (
+        args.hard_core_energy
+        if args.hard_core_energy is not None
+        else float(cfg["adapter"].get("hard_core_energy", 0.0))
+    )
+    adaptive_damping = (
+        False
+        if args.no_adaptive_damping
+        else bool(args.adaptive_damping or cfg["adapter"].get("adaptive_damping", False))
+    )
+    cov_mode = args.cov_mode or str(cfg["training"].get("cov_mode", "input"))
+    ema_decay = (
+        args.ema_decay
+        if args.ema_decay is not None
+        else float(cfg["training"].get("ema_decay", 0.0))
+    )
+
     train_cfg = {
         "method": method,
         "anchor_mu": anchor_mu,
         "lr": args.lr if args.lr is not None else cfg["training"]["lr"],
         "weight_decay": cfg["training"].get("weight_decay", 0.0),
+        "ema_decay": ema_decay,
+        "ema_start_ratio": float(cfg["training"].get("ema_start_ratio", 0.7)),
+        "cov_mode": cov_mode,
         "epochs_per_task": args.epochs if args.epochs is not None else cfg["training"]["epochs_per_task"],
         "micro_batch_size": (
             4 if args.synthetic else (args.micro_batch_size or cfg["training"]["micro_batch_size"])
@@ -486,6 +518,14 @@ def main(args: argparse.Namespace) -> Dict[str, Any]:
         "trace_normalize": cfg["adapter"].get("trace_normalize", True),
         "projection_mode": args.projection_mode or cfg["adapter"].get("projection_mode", "soft"),
         "time_scaling": cfg["adapter"].get("time_scaling", "none"),
+        "tail_floor_damping": bool(cfg["adapter"].get("tail_floor_damping", False)),
+        "hard_core_energy": 0.0 if args.synthetic else hard_core_energy,
+        "hard_core_damping": float(cfg["adapter"].get("hard_core_damping", 0.95)),
+        "max_hard_core_ratio": float(cfg["adapter"].get("max_hard_core_ratio", 0.25)),
+        "adaptive_damping": False if args.synthetic else adaptive_damping,
+        "open_ratio": float(cfg["adapter"].get("open_ratio", 0.75)),
+        "open_gain_threshold": float(cfg["adapter"].get("open_gain_threshold", 0.5)),
+        "pretrained_energy": 0.0 if args.synthetic else float(cfg["adapter"].get("pretrained_energy", 0.0)),
         "pretrained_prior_beta": cfg["adapter"].get("pretrained_prior_beta", 0.0),
         "eigh_device": args.eigh_device or cfg["training"].get("eigh_device", "cpu"),
         "erank_device": args.eigh_device or cfg["training"].get("erank_device", cfg["training"].get("eigh_device", "cpu")),
@@ -534,6 +574,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--r-null", type=int, default=None)
     parser.add_argument("--damping-lambda", type=float, default=None)
     parser.add_argument("--anchor-mu", type=float, default=None)
+    parser.add_argument("--init-mode", type=str, choices=["orthogonal", "kaiming"], default=None)
+    parser.add_argument("--hard-core-energy", type=float, default=None)
+    parser.add_argument("--adaptive-damping", action="store_true", help="Enable spectrum-adaptive openness-guaranteed damping")
+    parser.add_argument("--no-adaptive-damping", action="store_true", help="Disable spectrum-adaptive damping")
+    parser.add_argument("--cov-mode", type=str, choices=["input", "fisher", "gsw", "causal_mask"], default=None)
+    parser.add_argument("--ema-decay", type=float, default=None)
     parser.add_argument("--projection-mode", type=str, choices=["soft", "hard", "none"], default=None)
     parser.add_argument("--precision", type=str, default=None)
     parser.add_argument("--seed", type=int, default=None)

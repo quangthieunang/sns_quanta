@@ -277,6 +277,11 @@ def main(args: argparse.Namespace) -> Dict[str, Any]:
             if args.text_anchor_gamma is not None
             else float(cfg["adapter"].get("text_anchor_gamma", 0.0))
         )
+        historical_text_anchor_gamma = (
+            args.historical_text_anchor_gamma
+            if args.historical_text_anchor_gamma is not None
+            else float(cfg["adapter"].get("historical_text_anchor_gamma", 0.0))
+        )
         vision_orth_gamma = (
             args.vision_orth_gamma
             if args.vision_orth_gamma is not None
@@ -292,6 +297,11 @@ def main(args: argparse.Namespace) -> Dict[str, Any]:
             if args.hard_core_energy is not None
             else float(cfg["adapter"].get("hard_core_energy", 0.0))
         )
+        adaptive_damping = (
+            False
+            if args.no_adaptive_damping
+            else bool(args.adaptive_damping or cfg["adapter"].get("adaptive_damping", False))
+        )
         cov_mode = args.cov_mode or str(cfg["training"].get("cov_mode", "input"))
         use_visual_prototypes = bool(
             args.use_visual_prototypes or cfg["adapter"].get("use_visual_prototypes", False)
@@ -302,6 +312,8 @@ def main(args: argparse.Namespace) -> Dict[str, Any]:
             "method": method,
             "anchor_mu": anchor_mu,
             "text_anchor_gamma": 0.0 if args.synthetic else text_anchor_gamma,
+            "historical_text_anchor_gamma": 0.0 if args.synthetic else historical_text_anchor_gamma,
+            "historical_text_max_classes": int(cfg["adapter"].get("historical_text_max_classes", 64)),
             "vision_orth_gamma": 0.0 if args.synthetic else vision_orth_gamma,
             "vision_orth_prev_gamma": 0.0 if args.synthetic else vision_orth_prev_gamma,
             "vision_orth_cone_energy": float(cfg["adapter"].get("vision_orth_cone_energy", 0.99)),
@@ -314,6 +326,9 @@ def main(args: argparse.Namespace) -> Dict[str, Any]:
             "hard_core_energy": 0.0 if args.synthetic else hard_core_energy,
             "hard_core_damping": float(cfg["adapter"].get("hard_core_damping", 0.95)),
             "max_hard_core_ratio": float(cfg["adapter"].get("max_hard_core_ratio", 0.25)),
+            "adaptive_damping": False if args.synthetic else adaptive_damping,
+            "open_ratio": float(cfg["adapter"].get("open_ratio", 0.75)),
+            "open_gain_threshold": float(cfg["adapter"].get("open_gain_threshold", 0.5)),
             "use_visual_prototypes": False if args.synthetic else use_visual_prototypes,
             "proto_eval_alpha": float(cfg["adapter"].get("proto_eval_alpha", 0.5)),
             "eval_zero_shot": bool(cfg["training"].get("eval_zero_shot", True)),
@@ -380,10 +395,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--damping-lambda", type=float, default=None)
     parser.add_argument("--anchor-mu", type=float, default=None)
     parser.add_argument("--text-anchor-gamma", type=float, default=None)
+    parser.add_argument("--historical-text-anchor-gamma", type=float, default=None)
     parser.add_argument("--vision-orth-gamma", type=float, default=None)
     parser.add_argument("--vision-orth-prev-gamma", type=float, default=None)
     parser.add_argument("--hard-core-energy", type=float, default=None)
-    parser.add_argument("--cov-mode", type=str, choices=["input", "fisher"], default=None)
+    parser.add_argument("--adaptive-damping", action="store_true", help="Enable spectrum-adaptive openness-guaranteed damping")
+    parser.add_argument("--no-adaptive-damping", action="store_true", help="Disable spectrum-adaptive damping (fixed schedule ablation)")
+    parser.add_argument("--cov-mode", type=str, choices=["input", "fisher", "gsw", "causal_mask"], default=None)
     parser.add_argument("--use-visual-prototypes", action="store_true", help="Enable SNS-QuanTA++_cls prototype head")
     parser.add_argument("--time-scaling", type=str, choices=["none", "sqrt", "linear"], default=None)
     parser.add_argument("--projection-mode", type=str, choices=["soft", "hard", "none"], default=None)

@@ -132,6 +132,13 @@ class QuantaEinsumEngine:
         self._optimize: str = _choose_optimize_strategy(self.num_dims)
         self._train_expr_cache: Dict[int, object] = {}
         self._eval_expr: Optional[object] = None
+        self._rect_eval_expr_cache: Dict[Tuple[int, int], object] = {}
+        self._stride_0: int = prod(self.per_dim_features[1:]) if self.num_dims > 1 else 1
+        axis0_gate_indices = [
+            idx for idx, (_d1, d2) in enumerate(self.axis_pairs) if d2 == -self.num_dims
+        ]
+        self._first_axis0_gate_idx: int = axis0_gate_indices[0]
+        self._last_axis0_gate_idx: int = axis0_gate_indices[-1]
 
         # Pre-compute sequential per-gate einsum equations for fallback or explicit stepping
         self._seq_gate_eqs: List[str] = self._build_sequential_gate_eqs()
@@ -191,6 +198,22 @@ class QuantaEinsumEngine:
             )
         return self._eval_expr
 
+    def get_rect_eval_expr(self, k_out: int, k_in: int):
+        """Return a cached opt_einsum ContractExpression for rectangular leading-axis slicing."""
+        if not HAS_OPT_EINSUM:
+            return None
+        key = (int(k_out), int(k_in))
+        if key == (self.per_dim_features[0], self.per_dim_features[0]):
+            return self.get_eval_expr()
+        if key not in self._rect_eval_expr_cache:
+            shapes = [list(s) for s in self.tensor_shapes]
+            shapes[self._first_axis0_gate_idx][2] = key[1]
+            shapes[self._last_axis0_gate_idx][0] = key[0]
+            self._rect_eval_expr_cache[key] = oe.contract_expression(
+                self.eq_eval, *[tuple(s) for s in shapes], optimize=self._optimize
+            )
+        return self._rect_eval_expr_cache[key]
+
     def contract_input(
         self,
         x_reshaped: torch.Tensor,
@@ -235,3 +258,51 @@ class QuantaEinsumEngine:
         # Contract produces (in_features, *out_dims) -> reshape (in, out) -> transpose to (out, in)
         out = self.contract_input(eye_reshaped, tensors, use_opt_einsum=False)
         return out.reshape(self.total_features, self.total_features).transpose(0, 1).contiguous()
+
+    def materialize_rectangular_matrix(
+        self,
+        tensors: Sequence[torch.Tensor],
+        out_features: int,
+        in_features: int,
+        use_opt_einsum: bool = True,
+    ) -> torch.Tensor:
+        """
+        Exact memory-efficient rectangular materialization returning `(out_features, in_features)`.
+
+        When `in_features < total_features` or `out_features < total_features` (e.g., CLIP Vision
+        MLP `fc1` 768->3072 with factorization `[8, 8, 8, 6]`), slices the leading axis-0 index
+        directly on the first/last gate touching axis 0 BEFORE einsum contraction.
+        For `fc1` (768 = 2 * 384 vs 3072 = 8 * 384), this contracts directly into `(3072, 768)`
+        instead of `(3072, 3072)`, reducing forward/backward memory and FLOPs by 4x with exact
+        algebraic equivalence.
+        """
+        d0 = self.per_dim_features[0]
+        k_out = min(d0, max(1, (int(out_features) + self._stride_0 - 1) // self._stride_0))
+        k_in = min(d0, max(1, (int(in_features) + self._stride_0 - 1) // self._stride_0))
+
+        if k_out == d0 and k_in == d0:
+            mat = self.materialize_matrix(tensors, use_opt_einsum=use_opt_einsum)
+            return mat[:out_features, :in_features]
+
+        if use_opt_einsum and HAS_OPT_EINSUM:
+            sliced = list(tensors)
+            if k_in < d0:
+                t_in = sliced[self._first_axis0_gate_idx]
+                sliced[self._first_axis0_gate_idx] = t_in[:, :, :k_in, :]
+            if k_out < d0:
+                t_out = sliced[self._last_axis0_gate_idx]
+                sliced[self._last_axis0_gate_idx] = t_out[:k_out, :, :, :]
+            expr = self.get_rect_eval_expr(k_out, k_in)
+            rect_tensor = expr(*sliced, backend="torch")
+            mat = rect_tensor.reshape(k_out * self._stride_0, k_in * self._stride_0)
+            return mat[:out_features, :in_features]
+
+        # Exact sequential fallback using only `in_features` basis vectors
+        ref = tensors[0]
+        eye_in = torch.zeros((in_features, self.total_features), dtype=ref.dtype, device=ref.device)
+        idx = torch.arange(in_features, device=ref.device)
+        eye_in[idx, idx] = 1.0
+        eye_reshaped = eye_in.reshape(in_features, *self.per_dim_features)
+        out = self.contract_input(eye_reshaped, tensors, use_opt_einsum=False)
+        mat = out.reshape(in_features, self.total_features).transpose(0, 1)
+        return mat[:out_features, :in_features].contiguous()

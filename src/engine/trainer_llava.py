@@ -21,7 +21,7 @@ import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader
 
-from ..core.covariance import CovarianceCollector, SharedCovarianceRegistry
+from ..core.covariance import CovarianceCollector, FisherCovarianceCollector, SharedCovarianceRegistry
 from ..core.injector import (
     compute_total_tensor_anchor_loss,
     count_parameters,
@@ -87,6 +87,14 @@ class LLaVAContinualTrainer:
         self.mu = float(config.get("anchor_mu", 5e-4)) if self.method in ("sns_quanta", "vanilla_quanta") else 0.0
         self.lr = float(config.get("lr", 1e-4))
         self.weight_decay = float(config.get("weight_decay", 0.0))
+        self.ema_decay = float(config.get("ema_decay", 0.0))
+        self.ema_start_ratio = float(config.get("ema_start_ratio", 0.7))
+        raw_cov_mode = str(config.get("cov_mode", "input")).lower()
+        self.cov_mode = "fisher" if raw_cov_mode == "gsw" else raw_cov_mode
+        if self.cov_mode not in ("input", "fisher", "causal_mask"):
+            raise ValueError(
+                f"Unsupported cov_mode={raw_cov_mode!r}. Expected 'input', 'fisher' ('gsw'), or 'causal_mask'."
+            )
         self.epochs_per_task = int(config.get("epochs_per_task", 1))
         self.micro_batch_size = int(config.get("micro_batch_size", 2))
         self.grad_accum_steps = int(config.get("grad_accum_steps", 16))
@@ -107,6 +115,7 @@ class LLaVAContinualTrainer:
 
         self.input_device = _get_input_device(self.model, self.hw.torch_device)
         self.sns_layers = get_sns_quanta_layers(self.model)
+        self._sns_layer_list = list(self.sns_layers.values())
         self.cov_layers = get_covariance_layers(self.model)
         self.adapter_layers = get_adapter_layers(self.model)
 
@@ -117,14 +126,31 @@ class LLaVAContinualTrainer:
                 trace_normalize=bool(config.get("trace_normalize", True)),
                 projection_mode=proj_mode,
                 time_scaling=str(config.get("time_scaling", "none")),
+                tail_floor_damping=bool(config.get("tail_floor_damping", False)),
+                hard_core_energy=float(config.get("hard_core_energy", 0.0)),
+                hard_core_damping=float(config.get("hard_core_damping", 0.95)),
+                max_hard_core_ratio=float(config.get("max_hard_core_ratio", 0.25)),
+                adaptive_damping=bool(config.get("adaptive_damping", False)),
+                open_ratio=float(config.get("open_ratio", 0.75)),
+                open_gain_threshold=float(config.get("open_gain_threshold", 0.5)),
             )
             self.registry.register_layers(self.cov_layers)
-            default_prior = 0.5 if self.method == "keeplora" else 0.0
-            prior_beta = float(config.get("pretrained_prior_beta", default_prior))
-            if self.method == "keeplora" and prior_beta <= 0.0:
-                prior_beta = 0.5
-            if prior_beta > 0.0:
-                self.registry.init_pretrained_prior(self.cov_layers, beta=prior_beta)
+            pretrained_energy = float(config.get("pretrained_energy", 0.0))
+            if pretrained_energy > 0.0:
+                self.registry.init_pretrained_subspaces(
+                    self.cov_layers,
+                    energy_ratio_vision=0.0,
+                    energy_ratio_text=0.0,
+                    default_energy_ratio=pretrained_energy,
+                    svd_device=self.eigh_device,
+                )
+            else:
+                default_prior = 0.5 if self.method == "keeplora" else 0.0
+                prior_beta = float(config.get("pretrained_prior_beta", default_prior))
+                if self.method == "keeplora" and prior_beta <= 0.0:
+                    prior_beta = 0.5
+                if prior_beta > 0.0:
+                    self.registry.init_pretrained_prior(self.cov_layers, beta=prior_beta)
         else:
             self.registry = None
 
@@ -149,39 +175,43 @@ class LLaVAContinualTrainer:
             allowed.add("labels")
         return {k: v for k, v in batch.items() if k in allowed and isinstance(v, torch.Tensor)}
 
+    @staticmethod
+    def _compute_adaptive_ema_decay(base_decay: float, ema_steps: int) -> float:
+        if base_decay <= 0.0 or ema_steps <= 1:
+            return 0.0
+        adaptive_cap = 1.0 - 5.0 / float(ema_steps)
+        return float(min(base_decay, max(0.5, adaptive_cap)))
+
     def _prepare_all_layers(self, task_idx: int) -> Tuple[Dict[str, Any], Dict[str, Any]]:
-        projectors_by_group: Dict[str, Any] = {}
+        projectors_by_layer: Dict[str, Any] = {}
         spectrum_diag: Dict[str, Any] = {}
         if self.registry is not None and self.cov_layers:
-            projectors_by_group, spectrum_diag = self.registry.compute_all_projectors(
+            projectors_by_layer, spectrum_diag = self.registry.compute_all_layer_projectors(
                 self.cov_layers,
                 task_idx=task_idx + 1,
                 eigh_device=self.eigh_device,
             )
         for name, layer in self.adapter_layers.items():
             if self.registry is not None and name in self.cov_layers:
-                group = self.registry.get_group_for_layer(name, layer)
-                U_r, d_r = projectors_by_group.get(group, (None, None))
-                layer.prepare_for_task(U_r_cpu=U_r, d_r_cpu=d_r)
+                U_r, d_r, d_tail = projectors_by_layer.get(name, (None, None, 0.0))
+                layer.prepare_for_task(U_r_cpu=U_r, d_r_cpu=d_r, d_tail=d_tail)
             else:
                 layer.prepare_for_task(None, None)
-        return projectors_by_group, spectrum_diag
+        return projectors_by_layer, spectrum_diag
 
-    def _merge_all_layers(self, projectors_by_group: Dict[str, Any]) -> float:
+    def _merge_all_layers(self, projectors_by_layer: Dict[str, Any]) -> float:
         eranks: List[float] = []
         for name, layer in self.adapter_layers.items():
             if self.registry is not None and name in self.cov_layers:
-                group = self.registry.get_group_for_layer(name, layer)
-                U_r, d_r = projectors_by_group.get(group, (None, None))
-                delta_w = layer.merge_after_task(U_r_cpu=U_r, d_r_cpu=d_r)
+                U_r, d_r, d_tail = projectors_by_layer.get(name, (None, None, 0.0))
+                delta_w = layer.merge_after_task(U_r_cpu=U_r, d_r_cpu=d_r, d_tail=d_tail)
             else:
                 delta_w = layer.merge_after_task(None, None)
             eranks.append(compute_effective_rank(delta_w, device=self.erank_device))
         return float(np.mean(eranks)) if eranks else 0.0
 
-    @torch.no_grad()
     def _collect_task_covariance(self, task: MLLMTaskSpec, task_idx: int) -> Dict[str, Any]:
-        """Step D: Collect valid visual+text token covariance (strictly masking out PAD tokens)."""
+        """Step D: Collect PAD-free visual+text input or GSW/Fisher covariance on D_tilde_t."""
         if self.registry is None or not self.cov_layers:
             return {}
 
@@ -199,15 +229,85 @@ class LLaVAContinualTrainer:
             pin_memory=self.hw.device.startswith("cuda"),
             collate_fn=self.train_collator,
         )
-        with CovarianceCollector(self.registry, self.cov_layers) as collector:
-            for raw_batch in loader:
-                batch = self._move_batch_to_device(raw_batch)
-                valid_mask = batch.get("expanded_attention_mask", batch.get("attention_mask"))
-                collector.set_current_mask(valid_mask)
-                fwd_kwargs = self._model_forward_kwargs(batch, include_labels=False)
-                with get_amp_context(self.hw):
-                    _ = self.model(**fwd_kwargs)
-            cov_stats = collector.finalize()
+        if self.cov_mode in ("fisher", "causal_mask"):
+            return self._collect_fisher_covariance(
+                loader, binary_mask=(self.cov_mode == "causal_mask")
+            )
+
+        with torch.no_grad():
+            with CovarianceCollector(self.registry, self.cov_layers) as collector:
+                for raw_batch in loader:
+                    batch = self._move_batch_to_device(raw_batch)
+                    valid_mask = batch.get("expanded_attention_mask", batch.get("attention_mask"))
+                    collector.set_current_mask(valid_mask)
+                    fwd_kwargs = self._model_forward_kwargs(batch, include_labels=False)
+                    with get_amp_context(self.hw):
+                        _ = self.model(**fwd_kwargs)
+                cov_stats = collector.finalize()
+        return cov_stats
+
+    def _collect_fisher_covariance(
+        self,
+        loader: DataLoader,
+        binary_mask: bool = False,
+    ) -> Dict[str, Any]:
+        """
+        Gradient-Sensitivity-Weighted (GSW / Fisher-Inspired) Covariance for LLaVA CausalLM:
+        Weights every valid visual+text token by ||dL_answer / dy_n||_2^2 (answer-only CE loss
+        where prompt/image/pad tokens have label -100) with zero weight gradients allocated.
+        Temporarily disables gradient checkpointing during the pass to prevent hook double-counting.
+        """
+        assert self.registry is not None
+        was_gc = bool(getattr(self.model, "is_gradient_checkpointing", False))
+        if was_gc and hasattr(self.model, "gradient_checkpointing_disable"):
+            self.model.gradient_checkpointing_disable()
+
+        emb_handles: List[torch.utils.hooks.RemovableHandle] = []
+
+        def _enable_emb_grad(_mod, _inp, out):
+            if isinstance(out, torch.Tensor):
+                return out.detach().requires_grad_(True)
+            if isinstance(out, tuple) and out and isinstance(out[0], torch.Tensor):
+                return (out[0].detach().requires_grad_(True),) + out[1:]
+            return out
+
+        emb_candidates: List[nn.Module] = []
+        if hasattr(self.model, "get_input_embeddings"):
+            emb = self.model.get_input_embeddings()
+            if isinstance(emb, nn.Module):
+                emb_candidates.append(emb)
+        lm = getattr(self.model, "language_model", None)
+        if lm is not None and hasattr(lm, "embed_tokens") and isinstance(lm.embed_tokens, nn.Module):
+            if lm.embed_tokens not in emb_candidates:
+                emb_candidates.append(lm.embed_tokens)
+        proj = getattr(self.model, "multi_modal_projector", None)
+        if isinstance(proj, nn.Module) and proj not in emb_candidates:
+            emb_candidates.append(proj)
+        for mod in emb_candidates:
+            emb_handles.append(mod.register_forward_hook(_enable_emb_grad))
+
+        try:
+            with FisherCovarianceCollector(
+                self.registry, self.cov_layers, binary_mask=binary_mask
+            ) as collector:
+                with torch.enable_grad():
+                    for raw_batch in loader:
+                        batch = self._move_batch_to_device(raw_batch)
+                        valid_mask = batch.get("expanded_attention_mask", batch.get("attention_mask"))
+                        collector.set_current_mask(valid_mask)
+                        fwd_kwargs = self._model_forward_kwargs(batch, include_labels=True)
+                        with get_amp_context(self.hw):
+                            outputs = self.model(**fwd_kwargs)
+                            loss = outputs.loss if hasattr(outputs, "loss") else outputs[0]
+                        if loss is not None and torch.isfinite(loss):
+                            loss.float().backward()
+                cov_stats = collector.finalize()
+        finally:
+            for h in emb_handles:
+                h.remove()
+            self.model.zero_grad(set_to_none=True)
+            if was_gc and hasattr(self.model, "gradient_checkpointing_enable"):
+                self.model.gradient_checkpointing_enable()
         return cov_stats
 
     @torch.no_grad()
@@ -332,6 +432,24 @@ class LLaVAContinualTrainer:
         opt_steps = 0
         t_train_start = time.perf_counter()
 
+        # Step-Adaptive Intra-Task Gate EMA (matched to CLIP trainer; operates over optimizer steps)
+        ema_enabled = (self.ema_decay > 0.0) and (opt_steps_total >= 4)
+        ema_start_step = max(1, int(opt_steps_total * self.ema_start_ratio)) if ema_enabled else opt_steps_total + 1
+        ema_steps_planned = max(1, opt_steps_total - ema_start_step + 1)
+        eff_ema_decay = self._compute_adaptive_ema_decay(self.ema_decay, ema_steps_planned) if ema_enabled else 0.0
+        ema_shadow: Optional[List[torch.Tensor]] = None
+
+        def _update_ema_if_needed(cur_opt_step: int) -> None:
+            nonlocal ema_shadow
+            if not ema_enabled:
+                return
+            if ema_shadow is None and cur_opt_step >= ema_start_step:
+                ema_shadow = [p.detach().clone() for p in trainable_params]
+            elif ema_shadow is not None:
+                with torch.no_grad():
+                    for s, p in zip(ema_shadow, trainable_params):
+                        s.mul_(eff_ema_decay).add_(p.detach(), alpha=1.0 - eff_ema_decay)
+
         if torch.cuda.is_available():
             torch.cuda.synchronize()
 
@@ -346,7 +464,9 @@ class LLaVAContinualTrainer:
                 with get_amp_context(self.hw):
                     outputs = self.model(**fwd_kwargs)
                     task_loss = outputs.loss if hasattr(outputs, "loss") else outputs[0]
-                    anchor_loss = compute_total_tensor_anchor_loss(self.model, self.mu).to(task_loss.device)
+                    anchor_loss = compute_total_tensor_anchor_loss(
+                        self.model, self.mu, layers=self._sns_layer_list
+                    ).to(task_loss.device)
                     loss = (task_loss + anchor_loss) / float(self.grad_accum_steps)
 
                 if scaler is not None:
@@ -377,9 +497,10 @@ class LLaVAContinualTrainer:
                             torch.nn.utils.clip_grad_norm_(trainable_params, self.max_grad_norm)
                         optimizer.step()
                     optimizer.zero_grad(set_to_none=True)
+                    opt_steps += 1
                     if step_taken:
                         scheduler.step()
-                    opt_steps += 1
+                        _update_ema_if_needed(opt_steps)
 
                     if opt_steps == 1 or (opt_steps % self.log_interval_steps == 0) or opt_steps == opt_steps_total:
                         elapsed = time.perf_counter() - t_train_start
@@ -416,9 +537,15 @@ class LLaVAContinualTrainer:
                     torch.nn.utils.clip_grad_norm_(trainable_params, self.max_grad_norm)
                 optimizer.step()
             optimizer.zero_grad(set_to_none=True)
+            opt_steps += 1
             if step_taken:
                 scheduler.step()
-            opt_steps += 1
+                _update_ema_if_needed(opt_steps)
+
+        if ema_shadow is not None:
+            with torch.no_grad():
+                for p, s in zip(trainable_params, ema_shadow):
+                    p.copy_(s)
 
         if torch.cuda.is_available():
             torch.cuda.synchronize()
@@ -463,7 +590,7 @@ class LLaVAContinualTrainer:
             t0 = time.perf_counter()
             self.logger.info(f"=== Task {task_idx + 1}/{T}: {task.name} ===")
 
-            projectors, _ = self._prepare_all_layers(task_idx)
+            projectors, spec_diag = self._prepare_all_layers(task_idx)
             train_stats = self._train_single_task(task)
 
             t_merge = time.perf_counter()
@@ -475,7 +602,7 @@ class LLaVAContinualTrainer:
 
             t_cov = time.perf_counter()
             self._collect_task_covariance(task, task_idx)
-            self.logger.info(f"  [Cov] Collected task covariance in {time.perf_counter() - t_cov:.1f}s")
+            self.logger.info(f"  [Cov] Collected task covariance ({self.cov_mode}) in {time.perf_counter() - t_cov:.1f}s")
 
             for eval_idx, eval_task in enumerate(self.tasks):
                 t_ev = time.perf_counter()
@@ -488,6 +615,13 @@ class LLaVAContinualTrainer:
                 )
 
             duration_sec = time.perf_counter() - t0
+            active_diags = [d for d in spec_diag.values() if d.get("active")]
+            leak_vals = [d["energy_leakage_ratio"] for d in active_diags if "energy_leakage_ratio" in d]
+            mean_leakage = float(np.mean(leak_vals)) if leak_vals else 0.0
+            core_vals = [d["m_hard_core"] for d in active_diags if "m_hard_core" in d]
+            mean_hard_core = float(np.mean(core_vals)) if core_vals else 0.0
+            open_vals = [d["open_fraction"] for d in active_diags if "open_fraction" in d]
+            mean_open_frac = float(np.mean(open_vals)) if open_vals else 1.0
             log_entry = {
                 "task_idx": task_idx,
                 "task_name": task.name,
@@ -496,6 +630,9 @@ class LLaVAContinualTrainer:
                 "eval_self": acc_matrix[task_idx][task_idx],
                 "eval_self_f1": f1_matrix[task_idx][task_idx],
                 "effective_rank": mean_erank,
+                "energy_leakage": mean_leakage,
+                "mean_hard_core": mean_hard_core,
+                "mean_open_fraction": mean_open_frac,
                 "step_ms": train_stats["step_ms"],
                 "peak_vram_mb": train_stats["peak_vram_mb"],
                 "duration_sec": round(duration_sec, 2),
@@ -504,7 +641,8 @@ class LLaVAContinualTrainer:
             self.logger.info(
                 f"Task {task_idx + 1}/{T} ({task.name}) done in {duration_sec:.1f}s | "
                 f"Primary={acc_matrix[task_idx][task_idx]:.2f}% | F1={f1_matrix[task_idx][task_idx]:.2f}% | "
-                f"erank={mean_erank:.1f} | Peak VRAM={train_stats['peak_vram_mb']:.0f}MB"
+                f"erank={mean_erank:.1f} | core={mean_hard_core:.0f} | open={100.0 * mean_open_frac:.1f}% | "
+                f"leak={100.0 * mean_leakage:.1f}% | Peak VRAM={train_stats['peak_vram_mb']:.0f}MB"
             )
 
             self.ckpt_manager.save(
@@ -551,6 +689,9 @@ class LLaVAContinualTrainer:
                 "epochs_per_task": self.epochs_per_task,
                 "lr": self.lr,
                 "anchor_mu": self.mu,
+                "cov_mode": self.cov_mode,
+                "ema_decay": self.ema_decay,
+                "adaptive_damping": bool(self.registry.adaptive_damping) if self.registry is not None else False,
             },
             prefix=f"llava_mcl_{self.method}",
         )
